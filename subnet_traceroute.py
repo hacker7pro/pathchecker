@@ -35,7 +35,7 @@ from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 
 # Targets: single IPs and/or CIDR subnets (mix allowed).
 TARGETS = [
-    "192.0.2.0/28",
+    "10.200.112.87",
     # "8.8.8.8",
     # "10.0.0.0/24",
     # "192.0.0.0/8",      # huge! use SAMPLE_SIZE below
@@ -57,8 +57,8 @@ UDP_BASE_PORT = 33434         # base destination port when PROTOCOL = "udp"
 #   START_TTL = 1, MAX_HOPS = 4   -> find targets within 4 hops
 #   START_TTL = 3, MAX_HOPS = 4   -> find targets that are 3 or 4 hops away
 START_TTL = 1
-MAX_HOPS = 30
-PROBES_PER_HOP = 3            # probes sent for every TTL (1-16), like classic traceroute
+MAX_HOPS = 7
+PROBES_PER_HOP = 1            # probes sent for every TTL (1-16), like classic traceroute
 
 # Large subnets: probe only a random sample (0 = probe every host).
 SAMPLE_SIZE = 0
