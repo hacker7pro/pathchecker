@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """
-subnet_traceroute.py  -  Multi-target / subnet traceroute (Windows + Linux)
+subnet_traceroute.py - Multi-target / multi-protocol subnet traceroute
+                       (Windows + Linux)
 
-* NO command-line flags. Edit the CONFIG section below, save, then run:
+* NO command-line flags. Edit CONFIG, save, run:
       Linux  : sudo python3 subnet_traceroute.py
       Windows: run PowerShell / CMD "as Administrator" -> python subnet_traceroute.py
-* Raw sockets are required (root / Administrator).
-* Results are saved automatically and the run RESUMES automatically
-  (same config => same output folder => already finished targets are skipped).
+* Raw sockets are required (root / Administrator) for everything except
+  Windows + ICMP + USE_WINDOWS_ICMP_API=True (which uses the built-in ICMP API).
+* Multiple protocols are probed per target, ONE BY ONE (in PROTOCOLS order).
+  All IP protocol numbers 0-255 are supported (raw socket path).
+* Results are saved automatically and the run RESUMES automatically.
   Press Ctrl+C any time; start again and it continues.
 """
 
@@ -17,7 +20,6 @@ import csv
 import json
 import time
 import errno
-import queue
 import random
 import select
 import socket
@@ -41,24 +43,30 @@ TARGETS = [
     # "192.0.0.0/8",      # huge! use SAMPLE_SIZE below
 ]
 
-# Protocol used for the traceroute probes:
-#   "icmp" | "tcp" | "udp"
-#   or any IP protocol name / number:
-#   "ipinip" (4), "gre" (47), "esp" (50), "ah" (51), "sctp" (132), "ospf" (89),
-#   "ipv6" (41), "eigrp" (88), "pim" (103), "vrrp" (112), "l2tp" (115), or "99" ...
-PROTOCOL = "icmp"
+# Protocols probed per target, ONE BY ONE in this order.
+#   Names    : "icmp", "tcp", "udp", "gre", "esp", "ah", "sctp", "ospf", ...
+#   Numbers  : 1, 6, 17, 47, 50, 51, 132, ...
+#   Ranges   : "1-3", "50-52"
+#   Mixed    : ["icmp", "6-8", 17, "gre"]
+#   Any IP protocol number 0-255 is supported.
+#   Numbers 1 / 6 / 17 use the optimised probe paths
+#       (ICMP echo request, TCP SYN to TCP_PORT, UDP dgram to UDP_BASE_PORT+seq).
+#   Everything else uses a raw socket with a seq tag in the payload.
+# NOTE: per target, probes = len(PROTOCOLS) * PROBES_PER_HOP * (MAX_HOPS - START_TTL + 1).
+PROTOCOLS = [
+    "icmp",
+    "tcp",
+    # "udp",
+    # "gre", 47, "1-3", "50-52", "99",
+]
 
-TCP_PORT = 80                 # destination port when PROTOCOL = "tcp"
-UDP_BASE_PORT = 33434         # base destination port when PROTOCOL = "udp"
+TCP_PORT = 80                 # destination port when a protocol is 6 (TCP)
+UDP_BASE_PORT = 33434         # base destination port for protocol 17 (UDP)
 
 # Hop window - these are the ONLY hop settings.
-# A target is a MATCH if it answers at a TTL between START_TTL and MAX_HOPS.
-#   START_TTL = 1, MAX_HOPS = 30  -> normal full traceroute
-#   START_TTL = 1, MAX_HOPS = 4   -> find targets within 4 hops
-#   START_TTL = 3, MAX_HOPS = 4   -> find targets that are 3 or 4 hops away
-START_TTL = 1
+START_TTL = 3
 MAX_HOPS = 7
-PROBES_PER_HOP = 1            # probes sent for every TTL (1-16), like classic traceroute
+PROBES_PER_HOP = 2            # probes sent for every TTL (1-16), like classic traceroute
 
 # Large subnets: probe only a random sample (0 = probe every host).
 SAMPLE_SIZE = 0
@@ -72,24 +80,30 @@ MAX_CONSECUTIVE_TIMEOUTS = 4  # give up on a target after N silent hops in a row
 
 # Output
 OUTPUT_ROOT = "traceroute_results"
-SAVE_EVERY = 25               # state.json refresh interval (results are flushed per target)
+SAVE_EVERY = 25               # state.json refresh interval (results are flushed per record)
 SHOW_HOPS = True              # print every hop (ip + best RTT) on screen for each target
-DEBUG_RECEIVER = False        # True = print every ICMP packet the raw receiver gets (troubleshooting)
-USE_WINDOWS_ICMP_API = True   # Windows + icmp: use the built-in Windows ICMP API (same engine as tracert.exe)
+DEBUG_RECEIVER = False        # True = print every ICMP packet the raw receiver gets
+USE_WINDOWS_ICMP_API = True   # Windows + ICMP protocol: use the built-in ICMP API (same engine as tracert.exe)
 AUTO_OPEN_REPORT = True       # open report.html in the browser when the run ends / is stopped
-HTML_MAX_TARGETS = 50000      # max targets embedded in report.html (reached ones first); CSV files always have everything
+HTML_MAX_TARGETS = 50000      # max RECORDS embedded in report.html (reached ones first); CSV files always have everything
 
 # =============================================================================
 # END CONFIG
 # =============================================================================
 
-# Lookup table only (name -> number) so PROTOCOL can be "gre" instead of 47. Not a setting.
+# Lookup table only (name -> number) so PROTOCOLS can say "gre" instead of 47.
 IP_PROTOCOLS = {
     "icmp": 1, "igmp": 2, "ipinip": 4, "ip-in-ip": 4, "ipip": 4, "tcp": 6,
     "egp": 8, "udp": 17, "ipv6": 41, "6in4": 41, "gre": 47, "esp": 50, "ah": 51,
     "eigrp": 88, "ospf": 89, "pim": 103, "vrrp": 112, "l2tp": 115, "sctp": 132,
     "udplite": 136, "mpls-in-ip": 137,
 }
+
+# Reverse map (number -> canonical name). First name inserted wins.
+REVERSE_IP_PROTOCOLS = {}
+for _k, _v in IP_PROTOCOLS.items():
+    if _v not in REVERSE_IP_PROTOCOLS:
+        REVERSE_IP_PROTOCOLS[_v] = _k
 
 IDENT = os.getpid() & 0xFFFF
 IS_WINDOWS = os.name == "nt"
@@ -107,15 +121,45 @@ def is_admin():
         return False
 
 
-def resolve_protocol(p):
-    p = str(p).strip().lower()
-    if p in ("icmp", "tcp", "udp"):
-        return p, IP_PROTOCOLS[p]
-    if p in IP_PROTOCOLS:
-        return p, IP_PROTOCOLS[p]
-    if p.isdigit() and 0 <= int(p) <= 255:
-        return "proto-%s" % p, int(p)
-    sys.exit("Unknown PROTOCOL: %r" % p)
+def _canonical_proto_name(num):
+    return REVERSE_IP_PROTOCOLS.get(num, "proto-%d" % num)
+
+
+def parse_protocols(items):
+    """Accept names, numbers, ranges ('1-3'), or mixed. Returns [(name, num), ...]."""
+    if isinstance(items, (str, int)):
+        items = [items]
+    out = []
+    seen = set()
+
+    def add(name, num):
+        if num in seen:
+            return
+        seen.add(num)
+        out.append((name, num))
+
+    for raw in items:
+        s = str(raw).strip().lower()
+        # range: "a-b"
+        if "-" in s:
+            left, right = s.split("-", 1)
+            if left.strip().isdigit() and right.strip().isdigit():
+                lo, hi = int(left.strip()), int(right.strip())
+                if lo > hi:
+                    lo, hi = hi, lo
+                for n in range(max(0, lo), min(255, hi) + 1):
+                    add(_canonical_proto_name(n), n)
+                continue
+        if s in IP_PROTOCOLS:
+            add(s, IP_PROTOCOLS[s])
+        elif s.isdigit() and 0 <= int(s) <= 255:
+            n = int(s)
+            add(_canonical_proto_name(n), n)
+        else:
+            sys.exit("Unknown protocol entry: %r" % raw)
+    if not out:
+        sys.exit("PROTOCOLS is empty.")
+    return out
 
 
 def checksum(data):
@@ -188,10 +232,13 @@ class Pending:
 
 
 class Receiver:
-    """Pending-probe table + raw ICMP listener sockets (Windows gets two listeners)."""
+    """Pending-probe table + raw ICMP listener sockets (Windows gets two listeners).
 
-    def __init__(self, local_ip, proto_num):
-        self.proto_num = proto_num
+    Handles ALL protocols: the key includes the inner protocol number, so a
+    TCP probe and an ICMP probe to the same dst with the same seq/port never collide.
+    """
+
+    def __init__(self, local_ip):
         self.registry = {}
         self.lock = threading.Lock()
         self.stop_flag = False
@@ -211,10 +258,8 @@ class Receiver:
         return s
 
     def _open(self, local_ip):
-        # listener 1: plain raw ICMP socket (Linux, and normally Windows too)
         self.socks.append(("plain", self._new_sock()))
         if IS_WINDOWS:
-            # listener 2: bound to the NIC address + SIO_RCVALL (safety net on Windows)
             try:
                 s = self._new_sock()
                 s.bind((local_ip, 0))
@@ -266,11 +311,11 @@ class Receiver:
         if DEBUG_RECEIVER:
             print("[rx] ICMP type=%d code=%d from %s" % (itype, icode, src))
 
-        if itype == 0:  # echo reply
+        if itype == 0:  # echo reply -> ICMP protocol (key has proto 1)
             ident, seq = struct.unpack("!HH", icmp[4:8])
             if ident != IDENT:
                 return
-            self.deliver((src, seq), now, src, "reached", "echo-reply")
+            self.deliver((1, src, seq), now, src, "reached", "echo-reply")
             return
 
         if itype not in (3, 11, 12):
@@ -282,21 +327,22 @@ class Receiver:
         iproto = inner[9]
         idst = socket.inet_ntoa(inner[16:20])
         l4 = inner[iihl:iihl + 8]
-        if len(l4) < 4 or iproto != self.proto_num:
+        if len(l4) < 4:
             return
 
-        # Matching is tolerant: NAT / gateways may rewrite the ICMP id inside the quoted
-        # packet, so errors are matched on (original destination + sequence/port) only.
-        if iproto == 1:
-            if len(l4) < 8 or l4[0] != 8:
+        # Key = (inner protocol number, original destination, seq/port).
+        # Including the protocol prevents collisions between different probes
+        # to the same dst that happen to use the same seq/port number.
+        if iproto == 1:                      # ICMP
+            if len(l4) < 8 or l4[0] != 8:    # inner must be echo request
                 return
-            key = (idst, struct.unpack("!H", l4[6:8])[0])
-        elif iproto == 17:
-            key = (idst, struct.unpack("!H", l4[2:4])[0])        # dst port
-        elif iproto == 6:
-            key = (idst, struct.unpack("!H", l4[0:2])[0])        # src port
-        else:
-            key = (idst, struct.unpack("!H", l4[0:2])[0])        # our seq in payload
+            key = (1, idst, struct.unpack("!H", l4[6:8])[0])
+        elif iproto == 17:                   # UDP
+            key = (17, idst, struct.unpack("!H", l4[2:4])[0])     # dst port
+        elif iproto == 6:                    # TCP
+            key = (6, idst, struct.unpack("!H", l4[0:2])[0])      # src port
+        else:                                # raw proto (seq in payload)
+            key = (iproto, idst, struct.unpack("!H", l4[0:2])[0])
 
         if itype == 11:
             self.deliver(key, now, src, "ttl", "ttl-exceeded")
@@ -324,7 +370,7 @@ class Receiver:
 # ----------------------------------------------------------------------------- probes
 class WinIcmp:
     """Windows built-in ICMP API (iphlpapi.IcmpSendEcho) - the engine tracert.exe uses.
-    The OS itself receives the replies, so no raw socket, no admin and no firewall rule is needed."""
+    Used only for protocol 1 (ICMP)."""
 
     TTL_EXPIRED = (11013, 11014)
     UNREACH = (11002, 11003, 11004, 11005, 11015)
@@ -386,6 +432,8 @@ class WinIcmp:
 
 
 class Prober:
+    """One instance per protocol. All share the same Receiver (and WinIcmp for ICMP)."""
+
     def __init__(self, proto_name, proto_num, receiver, winicmp=None):
         self.name = proto_name
         self.num = proto_num
@@ -418,7 +466,7 @@ class Prober:
         return ("timeout", None, None, "")
 
     def _icmp(self, dst, ttl, seq):
-        key = (dst, seq)
+        key = (1, dst, seq)
         s = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
         try:
             s.setsockopt(socket.IPPROTO_IP, socket.IP_TTL, ttl)
@@ -439,7 +487,7 @@ class Prober:
 
     def _udp(self, dst, ttl, seq):
         port = UDP_BASE_PORT + seq
-        key = (dst, port)
+        key = (17, dst, port)
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             s.setsockopt(socket.IPPROTO_IP, socket.IP_TTL, ttl)
@@ -461,7 +509,7 @@ class Prober:
             s.setblocking(False)
             s.setsockopt(socket.IPPROTO_IP, socket.IP_TTL, ttl)
             s.bind(("", 0))
-            key = (dst, s.getsockname()[1])
+            key = (6, dst, s.getsockname()[1])
             p = self.rx.register(key)
             p.t0 = time.perf_counter()
             rc = s.connect_ex((dst, TCP_PORT))
@@ -481,7 +529,7 @@ class Prober:
                             return ("reached", dst, rtt, "tcp-open")
                         if err in ECONNREFUSED_SET:
                             return ("reached", dst, rtt, "tcp-rst")
-                        sock_err_seen = True      # wait for ICMP info instead
+                        sock_err_seen = True
                 else:
                     p.ev.wait(0.03)
             return self._finish(p)
@@ -493,7 +541,7 @@ class Prober:
             s.close()
 
     def _raw(self, dst, ttl, seq):
-        key = (dst, seq)
+        key = (self.num, dst, seq)
         s = None
         try:
             s = socket.socket(socket.AF_INET, socket.SOCK_RAW, self.num)
@@ -563,8 +611,6 @@ def trace_target(prober, dst, stop_event):
         if MAX_CONSECUTIVE_TIMEOUTS and silent >= MAX_CONSECUTIVE_TIMEOUTS:
             break
 
-    # If we start above TTL 1, an answer at START_TTL could come from a closer host.
-    # Check one TTL below the window to make sure the target is not nearer than START_TTL.
     if reached_ttl is not None and reached_ttl == START_TTL and START_TTL > 1:
         for attempt in range(probes):
             if stop_event.is_set():
@@ -589,18 +635,19 @@ def trace_target(prober, dst, stop_event):
 
 
 # ----------------------------------------------------------------------------- storage / resume
-def run_id(proto_name):
+def run_id(protocols):
     cfg = {
-        "targets": TARGETS, "proto": proto_name, "tcp": TCP_PORT, "udp": UDP_BASE_PORT,
+        "targets": TARGETS,
+        "protocols": [[n, num] for n, num in protocols],
+        "tcp": TCP_PORT, "udp": UDP_BASE_PORT,
         "start": START_TTL, "max": MAX_HOPS, "probes": PROBES_PER_HOP,
         "sample": SAMPLE_SIZE, "seed": SAMPLE_SEED,
     }
     h = hashlib.sha1(json.dumps(cfg, sort_keys=True).encode()).hexdigest()[:8]
-    return "%s_%s" % (proto_name, h), cfg
+    return "multi_%s" % h, cfg
 
 
 def fmt_hops(r):
-    """One line per hop: TTL, responding IP(s), RTT of every probe ('*' = no reply)."""
     lines = []
     for h in r["path"]:
         rt = "   ".join("*" if x is None else "%.1f ms" % x for x in h["rtts_ms"])
@@ -751,7 +798,7 @@ const D=RAW.map(function(r,i){
     const v=path[k].rtts.filter(function(z){return z!==null});
     if(path[k].ips.length&&v.length){rtt=Math.min.apply(null,v);break}
   }
-  return {i:i,t:r.t,tn:ip2n(r.t),s:r.s,h:r.h,l:r.l||'',ln:r.l?ip2n(r.l):-1,path:path,all:all,rtt:rtt,
+  return {i:i,t:r.t,tn:ip2n(r.t),pr:r.pr||'',s:r.s,h:r.h,l:r.l||'',ln:r.l?ip2n(r.l):-1,path:path,all:all,rtt:rtt,
           silent:path.some(function(x){return !x.ips.length})};
 });
 function hopAt(d,n){for(let k=0;k<d.path.length;k++){if(d.path[k].ttl===n)return d.path[k]}return null}
@@ -773,17 +820,21 @@ const S={sort:'t',dir:1,page:0,exp:new Set()};
 let C=null,VIEW=[];
 const STAT=['REACHED','NOT_REACHED','TOO_CLOSE','UNREACHABLE'].filter(function(s){return D.some(function(d){return d.s===s})});
 D.forEach(function(d){if(STAT.indexOf(d.s)<0)STAT.push(d.s)});
+const PROTOS=[];D.forEach(function(d){if(d.pr&&PROTOS.indexOf(d.pr)<0)PROTOS.push(d.pr)});PROTOS.sort();
 const DEF=Math.min(Math.max(3,META.window[0]),META.window[1]);
 
 function cfg(){
   const st=new Set();
   document.querySelectorAll('.stc').forEach(function(x){if(x.checked)st.add(x.value)});
+  const pr=new Set();
+  document.querySelectorAll('.prc').forEach(function(x){if(x.checked)pr.add(x.value)});
   return {q:makeMatcher($('q').value.trim()),hmin:num($('hmin').value),hmax:num($('hmax').value),
           hopn:num($('hopn').value),hip:makeMatcher($('hopip').value.trim()),scope:$('scope').value,
-          rttmin:num($('rttmin').value),st:st,hs:$('f_hs').checked,as:$('f_as').checked};
+          rttmin:num($('rttmin').value),st:st,pr:pr,hs:$('f_hs').checked,as:$('f_as').checked};
 }
 function pass(d,c,skipHop){
   if(!c.st.has(d.s))return false;
+  if(PROTOS.length&&!c.pr.has(d.pr))return false;
   if(c.q&&!c.q(d.t))return false;
   if(c.hmin!==null&&(d.h===null||d.h<c.hmin))return false;
   if(c.hmax!==null&&(d.h===null||d.h>c.hmax))return false;
@@ -799,6 +850,7 @@ function pass(d,c,skipHop){
 function key(d,k,c){
   switch(k){
     case 't':return d.tn;
+    case 'pr':return d.pr;
     case 's':return d.s;
     case 'h':return d.h===null?1e9:d.h;
     case 'hop':{const x=c.hopn===null?null:hopAt(d,c.hopn);return x&&x.ips.length?ip2n(x.ips[0]):(x?-1:-2)}
@@ -810,14 +862,14 @@ function key(d,k,c){
 function ipSpan(ip){return '<span class="ip" data-ip="'+esc(ip)+'" title="Click: show all targets whose path contains this IP">'+esc(ip)+'</span>'}
 
 function head(c){
-  const cols=[['t','Target'],['s','Status'],['h','Hops'],['hop',c.hopn===null?'Hop IP':'Hop '+c.hopn+' IP'],['l','Last responding hop'],['rtt','Final RTT (ms)']];
+  const cols=[['t','Target'],['pr','Proto'],['s','Status'],['h','Hops'],['hop',c.hopn===null?'Hop IP':'Hop '+c.hopn+' IP'],['l','Last responding hop'],['rtt','Final RTT (ms)']];
   return '<tr><th></th>'+cols.map(function(x){
     const on=S.sort===x[0];
     return '<th data-k="'+x[0]+'" class="'+(on?'sorted':'')+'">'+x[1]+(on?(S.dir>0?' &#9650;':' &#9660;'):'')+'</th>';
   }).join('')+'</tr>';
 }
 function detail(d){
-  let h='<tr class="detail"><td colspan="7"><table class="sub"><tr><th>TTL</th><th>IP(s)</th><th>RTT of each probe (ms)</th><th>Lost</th><th>Status</th></tr>';
+  let h='<tr class="detail"><td colspan="8"><table class="sub"><tr><th>TTL</th><th>IP(s)</th><th>RTT of each probe (ms)</th><th>Lost</th><th>Status</th></tr>';
   d.path.forEach(function(x){
     const ips=x.ips.length?x.ips.map(ipSpan).join(', '):'<span class="star">* (no reply)</span>';
     const r=x.rtts.map(function(v){return v===null?'*':v.toFixed(1)}).join(' &nbsp; ');
@@ -834,6 +886,7 @@ function row(d,c){
     hop=x?(x.ips.length?x.ips.map(ipSpan).join(', '):'<span class="star">* (no reply)</span>'):'<span class="star">&mdash;</span>';
   }else{hop='<span class="star">set Hop #</span>'}
   return '<tr class="row"><td><button class="tg" data-i="'+d.i+'">'+(open?'&minus;':'+')+'</button></td><td>'+ipSpan(d.t)+
+    '</td><td>'+esc(d.pr||'')+
     '</td><td class="st '+esc(d.s)+'">'+esc(d.s)+'</td><td>'+(d.h===null?'&ndash;':d.h)+'</td><td>'+hop+
     '</td><td>'+(d.l?ipSpan(d.l):'&ndash;')+'</td><td>'+(d.rtt===null?'&ndash;':d.rtt.toFixed(1))+'</td></tr>'+(open?detail(d):'');
 }
@@ -844,8 +897,8 @@ function renderTable(){
   if(S.page<0)S.page=0;
   const slice=VIEW.slice(S.page*size,(S.page+1)*size);
   $('thead').innerHTML=head(C);
-  $('tbody').innerHTML=slice.length?slice.map(function(d){return row(d,C)}).join(''):'<tr><td colspan="7" class="small">No targets match these filters.</td></tr>';
-  $('count').textContent=VIEW.length.toLocaleString()+' of '+D.length.toLocaleString()+' targets';
+  $('tbody').innerHTML=slice.length?slice.map(function(d){return row(d,C)}).join(''):'<tr><td colspan="8" class="small">No targets match these filters.</td></tr>';
+  $('count').textContent=VIEW.length.toLocaleString()+' of '+D.length.toLocaleString()+' records';
   $('pager').innerHTML='<button data-p="first"'+(S.page===0?' disabled':'')+'>&laquo;</button><button data-p="prev"'+(S.page===0?' disabled':'')+'>&lsaquo; Prev</button>'+
     '<span>Page '+(S.page+1)+' / '+pages+'</span><button data-p="next"'+(S.page>=pages-1?' disabled':'')+'>Next &rsaquo;</button><button data-p="last"'+(S.page>=pages-1?' disabled':'')+'>&raquo;</button>';
 }
@@ -858,15 +911,17 @@ function renderGroups(){
     if(!pass(d,c,true))return;
     const x=hopAt(d,c.hopn);
     const k=!x?'(path ends before this hop)':(x.ips.length?x.ips.join(','):'*');
-    let o=g.get(k);if(!o){o={n:0,r:0};g.set(k,o)}
-    o.n++;if(d.s==='REACHED')o.r++;
+    let o=g.get(k);if(!o){o={ts:new Set(),rs:new Set()};g.set(k,o)}
+    o.ts.add(d.t);
+    if(d.s==='REACHED')o.rs.add(d.t);
   });
-  const rows=Array.from(g.entries()).sort(function(a,b){return b[1].n-a[1].n}).slice(0,300);
-  const max=rows.length?rows[0][1].n:1;
+  const rows=Array.from(g.entries()).sort(function(a,b){return b[1].ts.size-a[1].ts.size}).slice(0,300);
+  const max=rows.length?rows[0][1].ts.size:1;
   if(!rows.length){$('groups').innerHTML='<p class="small">Nothing to group.</p>';return}
   $('groups').innerHTML='<div class="tablewrap" style="max-height:560px;overflow-y:auto"><table><tr><th>IP at hop '+c.hopn+'</th><th>Targets</th><th>Reached</th><th></th></tr>'+
     rows.map(function(r){
-      return '<tr class="grp" data-g="'+esc(r[0])+'"><td class="ip">'+esc(r[0])+'</td><td>'+r[1].n+'</td><td>'+r[1].r+'</td><td style="width:90px"><div class="bar" style="width:'+Math.max(2,Math.round(r[1].n/max*90))+'px"></div></td></tr>';
+      const n=r[1].ts.size,rr=r[1].rs.size;
+      return '<tr class="grp" data-g="'+esc(r[0])+'"><td class="ip">'+esc(r[0])+'</td><td>'+n+'</td><td>'+rr+'</td><td style="width:90px"><div class="bar" style="width:'+Math.max(2,Math.round(n/max*90))+'px"></div></td></tr>';
     }).join('')+'</table></div><p class="small">Click a row to filter the table to that IP.</p>';
 }
 function refresh(reset){
@@ -883,15 +938,16 @@ function refresh(reset){
 /* ---- static parts ---- */
 (function(){
   const cnt={};D.forEach(function(d){cnt[d.s]=(cnt[d.s]||0)+1});
-  let h='<div class="card"><b>'+D.length.toLocaleString()+'</b><span>targets in report</span></div>';
+  let h='<div class="card"><b>'+D.length.toLocaleString()+'</b><span>records in report</span></div>';
   STAT.forEach(function(s){h+='<div class="card"><b class="'+esc(s)+'">'+(cnt[s]||0).toLocaleString()+'</b><span>'+esc(s)+'</span></div>'});
   h+='<div class="card"><b id="c_show">0</b><span>shown after filters</span></div>';
   $('cards').innerHTML=h;
   $('chips').innerHTML=STAT.map(function(s){return '<label class="chip"><input type="checkbox" class="stc" value="'+esc(s)+'" checked> <span class="'+esc(s)+'">'+esc(s)+'</span></label>'}).join('')+
+    (PROTOS.length>1?'<span class="small" style="margin-left:6px">Protocol:</span>'+PROTOS.map(function(p){return '<label class="chip"><input type="checkbox" class="prc" value="'+esc(p)+'" checked> <span>'+esc(p)+'</span></label>'}).join(''):'')+
     '<label class="chip"><input type="checkbox" id="f_hs"> Hop # is silent (*)</label><label class="chip"><input type="checkbox" id="f_as"> Path has any * hop</label>';
-  $('metaline').textContent='protocol '+META.protocol+' | hop window '+META.window[0]+'-'+META.window[1]+' | '+META.probes+' probes/hop | generated '+META.generated;
+  $('metaline').textContent='protocols '+(META.protocols||[]).join(', ')+' | hop window '+META.window[0]+'-'+META.window[1]+' | '+META.probes+' probes/hop | generated '+META.generated;
   let b='';
-  if(META.truncated)b+='<div class="banner">Showing '+META.shown.toLocaleString()+' of '+META.total.toLocaleString()+' targets (reached targets first). Full data is in results.csv / hops.csv.</div>';
+  if(META.truncated)b+='<div class="banner">Showing '+META.shown.toLocaleString()+' of '+META.total.toLocaleString()+' records (reached ones first). Full data is in results.csv / hops.csv.</div>';
   if(!META.complete)b+='<div class="banner">Scan is not finished (paused or running). Run the script again to resume, then reopen this report.</div>';
   $('banner').innerHTML=b;
   $('hopn').value=DEF;
@@ -944,17 +1000,18 @@ $('reset').addEventListener('click',function(){
   ['q','hmin','hmax','hopip','rttmin'].forEach(function(id){$(id).value=''});
   $('hopn').value=DEF;$('scope').value='at';
   document.querySelectorAll('.stc').forEach(function(x){x.checked=true});
+  document.querySelectorAll('.prc').forEach(function(x){x.checked=true});
   $('f_hs').checked=false;$('f_as').checked=false;S.exp.clear();refresh(true);
 });
 function esv(v){v=String(v);return /[",\n]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v}
 $('csv').addEventListener('click',function(){
   const c=C;
-  const lines=[['target','status','hops_to_target','hop'+(c.hopn===null?'':c.hopn)+'_ip','last_responding_hop','final_rtt_ms','path'].join(',')];
+  const lines=[['target','protocol','status','hops_to_target','hop'+(c.hopn===null?'':c.hopn)+'_ip','last_responding_hop','final_rtt_ms','path'].join(',')];
   VIEW.forEach(function(d){
     const x=c.hopn!==null?hopAt(d,c.hopn):null;
     const hip=x?(x.ips.length?x.ips.join(';'):'*'):'';
     const path=d.path.map(function(p){return p.ips.length?p.ips.join('|'):'*'}).join(' > ');
-    lines.push([d.t,d.s,d.h===null?'':d.h,hip,d.l,d.rtt===null?'':d.rtt.toFixed(1),path].map(esv).join(','));
+    lines.push([d.t,d.pr||'',d.s,d.h===null?'':d.h,hip,d.l,d.rtt===null?'':d.rtt.toFixed(1),path].map(esv).join(','));
   });
   const blob=new Blob([lines.join('\r\n')],{type:'text/csv'});
   const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='filtered_targets.csv';
@@ -999,8 +1056,8 @@ def export_html(jsonl, html_path, meta):
             ips = h.get("ips") or ([h["ip"]] if h.get("ip") else [])
             rtts = [None if x is None else round(x, 1) for x in (h.get("rtts_ms") or [])]
             path.append([h["ttl"], ips, rtts, h["status"]])
-        out.append({"t": r["target"], "s": r["status"], "h": r["hops_to_target"],
-                    "l": r["last_responding_hop"], "p": path})
+        out.append({"t": r["target"], "pr": r.get("protocol", ""), "s": r["status"],
+                    "h": r["hops_to_target"], "l": r["last_responding_hop"], "p": path})
     meta = dict(meta, total=total, shown=len(out), truncated=truncated)
     page = HTML_TEMPLATE.replace("__META__", _js_safe(json.dumps(meta)))
     page = page.replace("__DATA__", _js_safe(json.dumps(out, separators=(",", ":"))))
@@ -1024,13 +1081,13 @@ def print_hop_summary(jsonl, hops=6, top=3):
                 ctr.setdefault(h["ttl"], Counter())[ips[0] if ips else "*"] += 1
     if not ctr:
         return
-    print("\nMost common IP at each hop (all targets):")
+    print("\nMost common IP at each hop (all records):")
     for ttl in sorted(ctr):
         print("  hop %-2d  %s" % (ttl, "   ".join("%s x%d" % kv for kv in ctr[ttl].most_common(top))))
 
 
 def load_done(path):
-    done, counts = set(), {"REACHED": 0, "NOT_REACHED": 0, "UNREACHABLE": 0, "MATCH": 0}
+    done, counts = set(), {"REACHED": 0, "NOT_REACHED": 0, "UNREACHABLE": 0, "TOO_CLOSE": 0, "MATCH": 0}
     if not os.path.exists(path):
         return done, counts
     with open(path, "r", encoding="utf-8") as f:
@@ -1042,7 +1099,7 @@ def load_done(path):
                 r = json.loads(line)
             except json.JSONDecodeError:
                 continue            # half-written last line after a crash
-            done.add(r["target"])
+            done.add((r["target"], r.get("protocol", "")))
             counts[r["status"]] = counts.get(r["status"], 0) + 1
             if r.get("in_hop_range"):
                 counts["MATCH"] += 1
@@ -1064,11 +1121,11 @@ def export_csv(jsonl, csv_path, matches_path):
             for h in r["path"]:
                 ips = h.get("ips") or ([h["ip"]] if h.get("ip") else [])
                 rtts = h.get("rtts_ms") or []
-                hop_rows.append([r["target"], h["ttl"], ";".join(ips) if ips else "*",
+                hop_rows.append([r["target"], r["protocol"], h["ttl"], ";".join(ips) if ips else "*",
                                  "/".join("*" if x is None else str(x) for x in rtts),
                                  h.get("sent", ""), h.get("lost", ""), h["status"]])
             if r.get("in_hop_range"):
-                matches.append("%s  (hops=%s)" % (r["target"], r["hops_to_target"]))
+                matches.append("%s  [%s]  (hops=%s)" % (r["target"], r["protocol"], r["hops_to_target"]))
     with open(csv_path, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["target", "protocol", "status", "hops_to_target", "in_hop_range",
@@ -1079,14 +1136,14 @@ def export_csv(jsonl, csv_path, matches_path):
     hops_path = os.path.join(os.path.dirname(csv_path), "hops.csv")
     with open(hops_path, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
-        w.writerow(["target", "ttl", "hop_ip", "rtts_ms", "probes_sent", "probes_lost", "status"])
+        w.writerow(["target", "protocol", "ttl", "hop_ip", "rtts_ms", "probes_sent", "probes_lost", "status"])
         w.writerows(hop_rows)
 
 
 # ----------------------------------------------------------------------------- main
 def main():
-    proto_name, proto_num = resolve_protocol(PROTOCOL)
-    rid, cfg = run_id(proto_name)
+    protocols = parse_protocols(PROTOCOLS)
+    rid, cfg = run_id(protocols)
     out_dir = os.path.join(OUTPUT_ROOT, rid)
     os.makedirs(out_dir, exist_ok=True)
     jsonl = os.path.join(out_dir, "results.jsonl")
@@ -1096,41 +1153,60 @@ def main():
     html_path = os.path.join(out_dir, "report.html")
 
     plan = build_target_plan()
-    total = count_targets(plan)
+    num_targets = count_targets(plan)
+    total = num_targets * len(protocols)        # expected records
     done, counts = load_done(jsonl)
 
     print("Run folder : %s" % out_dir)
-    print("Protocol   : %s (ip proto %d)   hop window: %d..%d   probes/hop: %d"
-          % (proto_name, proto_num, START_TTL, MAX_HOPS, PROBES_PER_HOP))
-    print("Targets    : %d total, %d already done (resume)" % (total, len(done)))
-    if total > 100000 and not SAMPLE_SIZE:
+    print("Protocols  : %s" % ", ".join("%s(%d)" % (n, num) for n, num in protocols))
+    print("Hop window : %d..%d   probes/hop: %d   (per target per protocol)"
+          % (START_TTL, MAX_HOPS, PROBES_PER_HOP))
+    print("Targets    : %d unique, %d protocols -> %d records total"
+          % (num_targets, len(protocols), total))
+    print("Resume     : %d records already done" % len(done))
+    if num_targets > 100000 and not SAMPLE_SIZE:
         print("WARNING: very large scan - consider SAMPLE_SIZE.")
 
-    winicmp, rx = None, None
-    if IS_WINDOWS and proto_num == 1 and USE_WINDOWS_ICMP_API:
+    # ICMP engine (Windows built-in API for protocol 1 only)
+    winicmp = None
+    if IS_WINDOWS and USE_WINDOWS_ICMP_API and any(num == 1 for _, num in protocols):
         try:
             winicmp = WinIcmp()
-            print("ICMP engine: Windows ICMP API (same as tracert.exe)")
+            print("ICMP engine: Windows ICMP API (used for protocol 1 only)")
         except Exception as e:
-            print("Windows ICMP API not available (%s) - using raw sockets" % e)
-    if winicmp is None:
+            print("Windows ICMP API not available (%s) - ICMP will use raw sockets" % e)
+            winicmp = None
+
+    # Raw receiver needed unless EVERY protocol is protocol 1 handled by WinIcmp.
+    need_raw = any(not (num == 1 and winicmp is not None) for _, num in protocols)
+    rx = None
+    if need_raw:
         if not is_admin():
             sys.exit("Raw sockets need privileges: run as root (Linux) or Administrator (Windows).")
         first = next(iter_targets(plan), "8.8.8.8")
-        rx = Receiver(local_ip_for(first), proto_num)
+        rx = Receiver(local_ip_for(first))
         rx.start()
         print("Engine: raw sockets")
-    prober = Prober(proto_name, proto_num, rx, winicmp)
+
+    # One Prober per protocol, all sharing the receiver / WinIcmp
+    probers = {}
+    for name, num in protocols:
+        w = winicmp if (num == 1 and winicmp is not None) else None
+        probers[name] = Prober(name, num, rx, w)
 
     stop_event = threading.Event()
     out_lock = threading.Lock()
     fout = open(jsonl, "a", encoding="utf-8")
     started = time.time()
-    finished = len(done)
+    finished = len(done)          # records already done from previous runs
+    initial_finished = finished
     warned = [False]
 
+    def total_answered():
+        return sum(p.answered for p in probers.values())
+
     def save_state(final=False):
-        st = {"run_id": rid, "config": cfg, "total_targets": total, "finished": finished,
+        st = {"run_id": rid, "config": cfg, "total_records": total, "finished": finished,
               "counts": counts, "complete": final, "started": started,
               "updated": time.strftime("%Y-%m-%d %H:%M:%S")}
         tmp = state_path + ".tmp"
@@ -1138,41 +1214,54 @@ def main():
             json.dump(st, f, indent=2)
         os.replace(tmp, state_path)
 
-    def work(dst):
-        r = trace_target(prober, dst, stop_event)
-        if r is None:
-            return
+    def work_target(dst):
         nonlocal finished
-        with out_lock:
-            fout.write(json.dumps(r) + "\n")
-            fout.flush()
-            os.fsync(fout.fileno())
-            finished += 1
-            counts[r["status"]] = counts.get(r["status"], 0) + 1
-            if r["in_hop_range"]:
-                counts["MATCH"] += 1
-            tag = r["status"]
-            if r["in_hop_range"]:
-                tag += " *MATCH*"
-            hop = r["hops_to_target"] if r["hops_to_target"] else "-"
-            print("[%d/%d] %-15s hops=%-3s %s" % (finished, total, r["target"], hop, tag))
-            if SHOW_HOPS:
-                for hop_line in fmt_hops(r):
-                    print(hop_line)
-            if not warned[0] and finished - len(done) >= 30 and prober.answered == 0:
-                warned[0] = True
-                print("WARNING: 30 targets done and NO probe got any reply. If Wireshark shows replies, the OS is"
-                      " not delivering them to Python (Windows firewall / adapter) - see notes.")
-            if finished % SAVE_EVERY == 0:
-                save_state()
+        for pname, pnum in protocols:
+            if (dst, pname) in done:
+                continue
+            if stop_event.is_set():
+                return
+            prober = probers[pname]
+            r = trace_target(prober, dst, stop_event)
+            if r is None:
+                return
+            with out_lock:
+                fout.write(json.dumps(r) + "\n")
+                fout.flush()
+                os.fsync(fout.fileno())
+                finished += 1
+                counts[r["status"]] = counts.get(r["status"], 0) + 1
+                if r["in_hop_range"]:
+                    counts["MATCH"] += 1
+                tag = r["status"]
+                if r["in_hop_range"]:
+                    tag += " *MATCH*"
+                hop = r["hops_to_target"] if r["hops_to_target"] else "-"
+                print("[%d/%d] %-15s %-8s hops=%-3s %s" % (
+                    finished, total, r["target"], r["protocol"], hop, tag))
+                if SHOW_HOPS:
+                    for hop_line in fmt_hops(r):
+                        print(hop_line)
+                if not warned[0] and finished - initial_finished >= 30 and total_answered() == 0:
+                    warned[0] = True
+                    print("WARNING: 30+ records done and NO probe got any reply. "
+                          "If Wireshark shows replies, the OS is not delivering them to Python "
+                          "(Windows firewall / adapter) - see notes.")
+                if finished % SAVE_EVERY == 0:
+                    save_state()
 
     pending = set()
+    submitted = set()
     try:
         with ThreadPoolExecutor(max_workers=THREADS) as ex:
             for dst in iter_targets(plan):
-                if dst in done:
+                if dst in submitted:
                     continue
-                pending.add(ex.submit(work, dst))
+                # Skip target entirely only if ALL protocols are already done
+                if all((dst, pname) in done for pname, _ in protocols):
+                    continue
+                submitted.add(dst)
+                pending.add(ex.submit(work_target, dst))
                 while len(pending) >= THREADS * 2:
                     d, pending = wait(pending, return_when=FIRST_COMPLETED)
             wait(pending)
@@ -1191,8 +1280,12 @@ def main():
         export_csv(jsonl, csv_path, matches_path)
         try:
             export_html(jsonl, html_path, {
-                "protocol": proto_name, "window": [START_TTL, MAX_HOPS], "probes": PROBES_PER_HOP,
-                "run_id": rid, "generated": time.strftime("%Y-%m-%d %H:%M:%S"), "complete": bool(complete)})
+                "protocols": [n for n, _ in protocols],
+                "window": [START_TTL, MAX_HOPS],
+                "probes": PROBES_PER_HOP,
+                "run_id": rid,
+                "generated": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "complete": bool(complete)})
         except Exception as e:
             print("HTML report failed: %s" % e)
 
@@ -1211,7 +1304,7 @@ def main():
             webbrowser.open(Path(html_path).resolve().as_uri())
         except Exception:
             pass
-    print("Probes answered: %d" % prober.answered)
+    print("Probes answered: %d" % total_answered())
     if rx is not None:
         print("ICMP packets seen by raw receiver: %s" % (rx.seen or "none"))
         if not rx.seen:
