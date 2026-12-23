@@ -8,32 +8,22 @@ mismatch scanner, extended with tunneling protocols:
     ipinip (4), etherip (97), gre (47), l2tp (115),
     ipsec (50) / ipsec_ah (51),
     vxlan (UDP 4789), gtp (UDP 2152), geneve (UDP 6081), fou/gue (UDP FOU_PORT),
-    mpls (proto 137, RFC 4023),                              ← MPLS-in-IP
-    mpls_gre (proto 47, GRE proto type 0x8847)               ← MPLS-over-GRE
-    mpls_udp (proto 17, UDP dst port 6635, RFC 7510)         ← MPLS-over-UDP
+    mpls (proto 137, RFC 4023),
+    mpls_gre (proto 47, GRE proto type 0x8847),
+    mpls_udp (proto 17, UDP dst port 6635, RFC 7510)
 
 Features:
   * Inner IP addresses support: single IP | CIDR | list | tuple
   * Inner TTLs are ARRAYS per tunnel family (iterated independently)
-  * TTL_MATRIX_MODE controls how outer TTL_LIST × inner *_INNER_TTLS combine:
-      "cross"      -> full matrix (default) — outer × inner_ttl
-      "outer_only" -> outer TTL only; inner TTL collapsed
-  * Separate INNER_OPTIONS section — inner IP carries its OWN
-    LSRR/SSRR/RR/TS/EIP/... (never inherited from outer OPTIONS)
-  * Startup preview (grouped per outer_ttl) + optional full dump
-  * HTML "TTL Matrix" tab — one row per (proto, outer_ttl, inner_ttl)
-  * Dedup: identical inner variants are collapsed (e.g. [1, 1] → 1)
-  * _sr1_tunnel(): captures router ICMP 3/11/12 replies (srp1 misses them)
+  * TTL_MATRIX_MODE controls how outer TTL_LIST × inner *_INNER_TTLS combine
+  * Separate INNER_OPTIONS section
+  * ICMP Quoted Proto: identifies which outer IP proto triggered each ICMP
+  * Startup preview + optional full dump
+  * HTML "TTL Matrix" tab + "Destination Reachability" tab
+  * _sr1_tunnel(): captures router ICMP 3/11/12 replies
   * TTL_LIST accepts: [1,2,3,4] | "1,2,3,4" | "1-10,32,64,128,255" | 64
     | [1, "2-5", 8, "128-130"]
   * PROTOCOLS accepts: [1] | "1,6,17" | ["ipinip","mpls","mpls_gre","mpls_udp"]
-
-Config layout (top → bottom):
-  1. Scan basics            2. Outer IPv4 options
-  3. Tunneling protocols    4. Inner IP options
-  5. Probe behaviour        6. Speed / reliability
-  7. Cross-product paths    8. Checkpoint / resume
-  9. Output directory & files
 """
 
 import copy, csv, ipaddress, itertools, json, os, platform, random, re
@@ -84,7 +74,7 @@ if OS_NAME == "Windows":
 # EXAMPLE: "192.31.242.45" or "192.31.242.0/24" or ["1.2.3.4","10.0.0.0/30"]
 # EFFECT: dest IP(s) of every probe — subnet expands per-IP
 # PITFALL: private IP may not route; CIDR capped by MAX_TARGET_HOSTS
-TARGET_IP        = "192.31.242.65"
+TARGET_IP        = "10.219.18.0/24",
 
 # VALID: 1-65535 | EFFECT: TCP dport for proto 6 | PITFALL: closed -> RST / ICMP 3/3
 TARGET_PORT      = 443
@@ -93,7 +83,7 @@ TARGET_PORT      = 443
 # EXAMPLE: [1,2,3,4] or "1,2,3,4" or "1-10,32,64,128,255" or "1-8,64" or 64
 # EFFECT:  one probe set per TTL; hop replies via ICMP 11/0
 # PITFALL: TTL=1 only hits gateway; higher TTL needed for far hops; max 255
-TTL_LIST         = "1-10"
+TTL_LIST         = "1-15"
 
 # VALID: "all" | list of ints | comma string | list mixing ints and named aliases
 # ALIASES: ipinip(4) mpls(137) mpls_gre(3001) mpls_udp(3002)
@@ -101,8 +91,8 @@ TTL_LIST         = "1-10"
 #          vxlan(4789) gtp(2152) geneve(6081) fou/gue(7001)
 # EXAMPLE: [1] | "1,6,17" | ["ipinip","mpls"] | ["mpls_gre","mpls_udp"]
 # EFFECT:  auto L4 payload per proto; named aliases route to tunnel builders
-# PITFALL: "all" = slow; UDP tunnels use pseudo-proto IDs (see _UDP_TUNNEL_PSEUDO_PROTOS)
-PROTOCOLS        = [1]
+# PITFALL: "all" = slow; UDP tunnels use pseudo-proto IDs
+PROTOCOLS        = [1,6,17]
 
 # VALID: auto | one_by_one | combined
 # EFFECT: non-cross-product expansion of router sets
@@ -119,413 +109,189 @@ MAX_TARGET_HOSTS = 100000
 MAX_INNER_HOSTS  = 100000
 
 # VALID: "cross" | "outer_only"
-# EXAMPLE: "cross"      -> tunnel probes iterate outer_ttl × inner_ttl (full matrix)
-#          "outer_only" -> tunnel probes use outer TTL only; inner TTL collapsed
-# EFFECT:  how TTL_LIST and tunnel *_INNER_TTLS combine for TUNNEL protocols
-#          (non-tunnel protocols always use outer TTL only)
-# PITFALL: "cross" multiplies probes = |TTL_LIST| × |inner_ttls| × |opts| × |src| × |dst|
+# EFFECT: how TTL_LIST × tunnel *_INNER_TTLS combine for TUNNEL protocols
 TTL_MATRIX_MODE  = "cross"
 
-# VALID: True/False | EFFECT: print TTL matrix preview (grouped per outer_ttl) at startup
+# VALID: True/False | EFFECT: print TTL matrix preview at startup
 PRINT_TTL_MATRIX = True
 
-# VALID: True/False
-# EFFECT: if True, dump the FULL TTL matrix (every pair) at startup.
-#         Leave False for large matrices — the grouped summary is usually enough.
-# PITFALL: a 20×20 matrix = 400 lines
+# VALID: True/False | EFFECT: dump the FULL TTL matrix (every pair) at startup
 PRINT_TTL_MATRIX_FULL = False
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-#  2. OUTER IPv4 OPTIONS  (apply to OUTER IP header of every probe)
+#  2. OUTER IPv4 OPTIONS
 # ═══════════════════════════════════════════════════════════════════════════
 
-# VALID: list of option names or "all":
-#   IP-address dynamic: lsrr, ssrr, rr, ts_ip, tr, eip, sdb, ump, cipso
-#   Padding:            none, nop, eol, eool
-#   Measurement:        ts (68, timestamps only — flag=0), zsu (10)
-#   Active prod:        ra (148 Router Alert)
-#   Security:           sec (130), esec (133)
-#   Flow:               finn (205), imitd (144), qs (25)
-#   Experimental:       exp30, exp94, exp158, exp222
-#   Deprecated:         sid, mtup, mtur, visa, encode, addext, dps
-#   Unassigned:         unassigned150
-#   Malformed:          malformed, unknown
+# VALID: list of option names or "all"
 OPTIONS          = ["lsrr"]
 
-# VALID: auto|min|max|int 5..15 | EFFECT: header length | PITFALL: min/max with options = mismatch
+# VALID: auto|min|max|int 5..15 | EFFECT: header length
 IHL_MODES        = ["auto"]
 
 # VALID: actual|minus4|plus4|zero|header20|max|pad<N>_exact/minus/plus/zero|mingled
-LENGTH_MODES     = ["pad500_zero"]
+LENGTH_MODES     = ["actual"]
 
-# VALID: True/False | EFFECT: False keeps wire dst=TARGET_IP | PITFALL: True swaps dst
+# VALID: True/False | EFFECT: False keeps wire dst=TARGET_IP
 AUTO_LSRR_SWAP   = False
 
-# VALID: tuple/list IPv4 or CIDR | EFFECT: LSRR (131) router list | PITFALL: CIDR expands per ROUTER_MODE
-LSRR_ROUTERS     = ("62.115.124.0/24",)
+# VALID: tuple/list IPv4 or CIDR | EFFECT: LSRR (131) router list
+LSRR_ROUTERS     = ("10.219.18.0/24","10.200.112.86",)
 
-# VALID: tuple/list IPv4 or CIDR | EFFECT: SSRR (137) router list | PITFALL: must match adjacency
+# VALID: tuple/list IPv4 or CIDR | EFFECT: SSRR (137) router list
 SSRR_ROUTERS     = ("10.0.0.1", "10.0.0.2")
 
-# VALID: tuple of IPv4 strings, max 9 slots | EFFECT: RR (7) Record Route initial slots
+# VALID: tuple of IPv4 strings, max 9 slots | EFFECT: RR (7) initial slots
 RR_ADDRESSES     = ("0.0.0.0","0.0.0.0","0.0.0.0","0.0.0.0","0.0.0.0",
                     "0.0.0.0","0.0.0.0","0.0.0.0","0.0.0.0")
 
-# VALID: tuple of IPv4 strings, max 4 slots | EFFECT: TS (68) flag=3 prespecified IP slots
+# VALID: tuple of IPv4 strings, max 4 slots | EFFECT: TS (68) flag=3 slots
 TS_IP_ADDRESSES  = ("192.168.1.1", "192.168.1.2")
 
-# VALID: single IPv4 string | EFFECT: TR (82, RFC 1393) Traceroute originator IP
+# VALID: single IPv4 string | EFFECT: TR (82) originator IP
 TR_ORIGINATOR_IP = "192.168.1.1"
 
-# VALID: IPv4-format string | EFFECT: EIP (145, RFC 1385) address field | PITFALL: routers reject -> ICMP 12
+# VALID: IPv4-format string | EFFECT: EIP (145) address field
 EIP_EXTENDED_IP  = "0.0.0.0"
 
-# VALID: True/False | EFFECT: True = partial (2-byte) EIP, False = full (4-byte) EIP
+# VALID: True/False | EFFECT: True = partial (2-byte) EIP
 EIP_PARTIAL      = False
 
-# VALID: tuple of IPv4 strings, max 9 | EFFECT: SDB (149) Selective Directed Broadcast destinations
+# VALID: tuple of IPv4 strings, max 9 | EFFECT: SDB (149) destinations
 SDB_ADDRESSES    = ("10.0.0.1", "10.0.0.2")
 
-# VALID: single IPv4 string | EFFECT: UMP (152) Upstream Multicast Packet upstream neighbor
+# VALID: single IPv4 string | EFFECT: UMP (152) upstream neighbor
 UMP_UPSTREAM_IP  = "10.0.0.1"
 
-# VALID: tuple of IPv4 strings, max 7 | EFFECT: CIPSO (134) tag 5 (Routing) gateway IPs
+# VALID: tuple of IPv4 strings, max 7 | EFFECT: CIPSO (134) tag 5 gateway IPs
 CIPSO_GATEWAYS   = ("10.0.0.1", "10.0.0.2")
 
 
 # ═══════════════════════════════════════════════════════════════════════════
 #  3. TUNNELING PROTOCOLS
-#
-#  Add aliases to PROTOCOLS:
-#    ipinip, mpls, mpls_gre, mpls_udp, etherip, gre, l2tp,
-#    ipsec, ipsec_ah, vxlan, gtp, geneve, fou, gue
-#
-#  *_INNER_SRC / *_INNER_DST accept: single IP | CIDR | list | tuple
-#  *_INNER_TTLS are ARRAYS — each value is a separate inner TTL.
 # ═══════════════════════════════════════════════════════════════════════════
 
 # ─── IP-in-IP (proto 4, RFC 2003) ───
-
-# VALID: IPv4 string, CIDR, or list/tuple of either
-# EXAMPLE: "10.0.0.1" | "10.0.0.0/30" | ("10.0.0.1","10.0.0.2")
-# EFFECT: inner IP src(s); CIDR expands per-IP (capped by MAX_INNER_HOSTS)
-# PITFALL: private may not route; too-wide CIDR is slow
 IPINIP_INNER_SRC     = "10.0.0.1"
-
-# VALID: IPv4 string, CIDR, list/tuple of either, or None
-# EXAMPLE: None | "10.0.0.2" | "10.0.0.0/30"
-# EFFECT: inner IP dst(s); None -> use target_ip
-# PITFALL: CIDR expands per-IP
 IPINIP_INNER_DST     = None
-
-# VALID: list of int 0-255 | EFFECT: inner IP TTLs to try | PITFALL: 0 dies at sender
 IPINIP_INNER_TTLS    = [64]
-
-# VALID: 0-255 | EFFECT: inner IP proto | PITFALL: 4 = nested IP-in-IP (depth-limited)
 IPINIP_INNER_PROTO   = 6
 
-# ─── MPLS-in-IP (IP proto 137, RFC 4023) — alias "mpls" ───
-#
-# Wire format:  IP(proto=137) / [MPLS label stack] / IP(inner)
-
-# VALID: IPv4 string, CIDR, list/tuple | EFFECT: inner IP src(s)
+# ─── MPLS-in-IP (IP proto 137, RFC 4023) ───
 MPLS_INNER_SRC       = "10.0.0.1"
-
-# VALID: IPv4 string, CIDR, list/tuple, or None | EFFECT: inner IP dst(s)
 MPLS_INNER_DST       = None
-
-# VALID: list of ints 0..2^20-1 | EFFECT: MPLS label stack | PITFALL: bottom-of-stack auto-set
 MPLS_LABELS          = [100]
-
-# VALID: 0-7 | EFFECT: MPLS traffic class (3-bit) | PITFALL: ignored by most routers
 MPLS_TC              = 0
-
-# VALID: 0-255 | EFFECT: MPLS label TTL (8-bit) | PITFALL: 0 dies at first hop
 MPLS_LABEL_TTL       = 64
-
-# VALID: list of int 0-255 | EFFECT: inner IP TTLs to try | PITFALL: 0 dies at sender
 MPLS_INNER_TTLS      = [64]
-
-# VALID: 0-255 | EFFECT: inner IP proto after MPLS stack | PITFALL: 4=IP-in-IP, 6=TCP
 MPLS_INNER_PROTO     = 4
 
-# ─── MPLS-over-GRE (IP proto 47, GRE Protocol Type 0x8847) — alias "mpls_gre" ───
-#
-# Wire format:  IP(proto=47) / GRE(proto_type=0x8847) / [MPLS label stack] / IP(inner)
-#
-# GRE Protocol Type 0x8847 = MPLS unicast
-# GRE Protocol Type 0x8848 = MPLS multicast
-
-# VALID: IPv4 string, CIDR, list/tuple | EFFECT: inner IP src(s)
+# ─── MPLS-over-GRE (IP proto 47, GRE proto type 0x8847) ───
 MPLS_GRE_INNER_SRC     = "10.0.0.1"
-
-# VALID: IPv4 string, CIDR, list/tuple, or None | EFFECT: inner IP dst(s)
 MPLS_GRE_INNER_DST     = None
-
-# VALID: list of int 0-255 | EFFECT: inner IP TTLs to try | PITFALL: 0 dies at sender
 MPLS_GRE_INNER_TTLS    = [64]
-
-# VALID: 0-255 | EFFECT: inner IP proto after MPLS stack | PITFALL: 4=IP-in-IP, 6=TCP
 MPLS_GRE_INNER_PROTO   = 4
-
-# VALID: 32-bit int or None | EFFECT: GRE Key field | PITFALL: None = omit Key field
 MPLS_GRE_KEY           = 0x00000001
-
-# VALID: 32-bit int or None | EFFECT: GRE Sequence field | PITFALL: None = omit Seq field
 MPLS_GRE_SEQ           = None
-
-# VALID: list of ints 0..2^20-1 | EFFECT: MPLS label stack for MPLS-over-GRE
 MPLS_GRE_LABELS        = [100]
-
-# VALID: 0-7 | EFFECT: MPLS traffic class (3-bit)
 MPLS_GRE_TC            = 0
-
-# VALID: 0-255 | EFFECT: MPLS label TTL (8-bit) | PITFALL: 0 dies at first hop
 MPLS_GRE_LABEL_TTL     = 64
 
-# ─── MPLS-over-UDP (IP proto 17, UDP dst port 6635, RFC 7510) — alias "mpls_udp" ───
-#
-# Wire format:  IP(proto=17) / UDP(dport=6635) / [MPLS label stack] / IP(inner)
-#
-# RFC 7510 default UDP dst port: 6635 (MPLS-in-UDP well-known)
-
-# VALID: 1-65535 | EFFECT: UDP destination port | PITFALL: 6635 = RFC 7510 default
+# ─── MPLS-over-UDP (IP proto 17, UDP dst port 6635, RFC 7510) ───
 MPLS_UDP_PORT          = 6635
-
-# VALID: IPv4 string, CIDR, list/tuple | EFFECT: inner IP src(s)
 MPLS_UDP_INNER_SRC     = "10.0.0.1"
-
-# VALID: IPv4 string, CIDR, list/tuple, or None | EFFECT: inner IP dst(s)
 MPLS_UDP_INNER_DST     = None
-
-# VALID: list of int 0-255 | EFFECT: inner IP TTLs to try | PITFALL: 0 dies at sender
 MPLS_UDP_INNER_TTLS    = [64]
-
-# VALID: 0-255 | EFFECT: inner IP proto after MPLS stack | PITFALL: 4=IP-in-IP, 6=TCP
 MPLS_UDP_INNER_PROTO   = 4
-
-# VALID: list of ints 0..2^20-1 | EFFECT: MPLS label stack for MPLS-over-UDP
 MPLS_UDP_LABELS        = [100]
-
-# VALID: 0-7 | EFFECT: MPLS traffic class (3-bit)
 MPLS_UDP_TC            = 0
-
-# VALID: 0-255 | EFFECT: MPLS label TTL (8-bit) | PITFALL: 0 dies at first hop
 MPLS_UDP_LABEL_TTL     = 64
 
 # ─── EtherIP (proto 97, RFC 3378) ───
-
-# VALID: MAC address string | EFFECT: inner Ethernet src MAC | PITFALL: must be valid 6-byte MAC
 ETHERIP_INNER_SRC_MAC   = "00:11:22:33:44:55"
-
-# VALID: MAC address string | EFFECT: inner Ethernet dst MAC | PITFALL: must be valid 6-byte MAC
 ETHERIP_INNER_DST_MAC   = "66:77:88:99:aa:bb"
-
-# VALID: 0x0000-0xFFFF | EFFECT: inner EtherType | PITFALL: 0x0800=IPv4, 0x86DD=IPv6
 ETHERIP_INNER_ETHERTYPE = 0x0800
-
-# VALID: IPv4 string, CIDR, list/tuple | EFFECT: inner IP src(s) inside Ethernet frame
 ETHERIP_INNER_IP_SRC    = "10.0.0.1"
-
-# VALID: IPv4 string, CIDR, list/tuple, or None | EFFECT: inner IP dst(s)
 ETHERIP_INNER_IP_DST    = None
-
-# VALID: list of int 0-255 | EFFECT: inner IP TTLs to try
 ETHERIP_INNER_IP_TTLS   = [64]
-
-# VALID: 0-255 | EFFECT: inner IP proto (6=TCP, 17=UDP, 4=IP-in-IP)
 ETHERIP_INNER_IP_PROTO  = 6
 
-# ─── GRE (proto 47, RFC 2784 / 2890, GRE proto type 0x0800 IPv4) ───
-
-# VALID: 32-bit int or None | EFFECT: GRE Key field | PITFALL: None = omit Key field
+# ─── GRE (proto 47, RFC 2784 / 2890) ───
 GRE_KEY         = 0x00000001
-
-# VALID: 32-bit int or None | EFFECT: GRE Sequence field | PITFALL: None = omit Seq field
 GRE_SEQ         = None
-
-# VALID: IPv4 string, CIDR, list/tuple | EFFECT: inner IP src(s)
 GRE_INNER_SRC   = "10.0.0.1"
-
-# VALID: IPv4 string, CIDR, list/tuple, or None | EFFECT: inner IP dst(s)
 GRE_INNER_DST   = None
-
-# VALID: list of int 0-255 | EFFECT: inner IP TTLs to try
 GRE_INNER_TTLS  = [64]
-
-# VALID: 0-255 | EFFECT: inner IP proto | PITFALL: 4=IP-in-IP, 6=TCP, 17=UDP
 GRE_INNER_PROTO = 6
 
 # ─── VXLAN (UDP 4789, RFC 7348) ───
-
-# VALID: 0..2^24-1 | EFFECT: VXLAN Network Identifier | PITFALL: 24-bit; higher values masked
 VXLAN_VNI              = 100
-
-# VALID: MAC address string | EFFECT: inner Ethernet src MAC
 VXLAN_INNER_SRC_MAC    = "00:11:22:33:44:55"
-
-# VALID: MAC address string | EFFECT: inner Ethernet dst MAC
 VXLAN_INNER_DST_MAC    = "66:77:88:99:aa:bb"
-
-# VALID: 0x0000-0xFFFF | EFFECT: inner EtherType | PITFALL: 0x0800=IPv4
 VXLAN_INNER_ETHERTYPE  = 0x0800
-
-# VALID: IPv4 string, CIDR, list/tuple | EFFECT: inner IP src(s)
 VXLAN_INNER_IP_SRC     = "10.0.0.1"
-
-# VALID: IPv4 string, CIDR, list/tuple, or None | EFFECT: inner IP dst(s)
 VXLAN_INNER_IP_DST     = None
-
-# VALID: list of int 0-255 | EFFECT: inner IP TTLs to try
 VXLAN_INNER_IP_TTLS    = [64]
-
-# VALID: 0-255 | EFFECT: inner IP proto (6=TCP)
 VXLAN_INNER_IP_PROTO   = 6
 
 # ─── GTP-U (UDP 2152, 3GPP TS 29.281) ───
-
-# VALID: 32-bit int | EFFECT: Tunnel Endpoint ID | PITFALL: 0 = default TEID
 GTP_TEID        = 0x00000001
-
-# VALID: IPv4 string, CIDR, list/tuple | EFFECT: inner IP src(s)
 GTP_INNER_SRC   = "10.0.0.1"
-
-# VALID: IPv4 string, CIDR, list/tuple, or None | EFFECT: inner IP dst(s)
 GTP_INNER_DST   = None
-
-# VALID: list of int 0-255 | EFFECT: inner IP TTLs to try
 GTP_INNER_TTLS  = [64]
-
-# VALID: 0-255 | EFFECT: inner IP proto | PITFALL: 6=TCP, 17=UDP
 GTP_INNER_PROTO = 6
 
 # ─── L2TPv3 (proto 115, RFC 3931) ───
-
-# VALID: 32-bit int | EFFECT: Session ID | PITFALL: 0 = control connection
 L2TP_SESSION_ID  = 0x00000001
-
-# VALID: None or hex string (4/8 bytes) | EFFECT: Cookie field | PITFALL: "01020304" = 4 bytes
 L2TP_COOKIE      = None
-
-# VALID: IPv4 string, CIDR, list/tuple | EFFECT: inner IP src(s)
 L2TP_INNER_SRC   = "10.0.0.1"
-
-# VALID: IPv4 string, CIDR, list/tuple, or None | EFFECT: inner IP dst(s)
 L2TP_INNER_DST   = None
-
-# VALID: list of int 0-255 | EFFECT: inner IP TTLs to try
 L2TP_INNER_TTLS  = [64]
-
-# VALID: 0-255 | EFFECT: inner IP proto | PITFALL: 6=TCP
 L2TP_INNER_PROTO = 6
 
-# ─── IPsec ESP (proto 50) / AH (proto 51) — no visible inner IP ───
-
-# VALID: 32-bit int | EFFECT: Security Parameters Index | PITFALL: 0 = invalid
+# ─── IPsec ESP (proto 50) / AH (proto 51) ───
 IPSEC_SPI         = 0x00001001
-
-# VALID: 32-bit int | EFFECT: Sequence number | PITFALL: anti-replay usually rejects 0
 IPSEC_SEQ         = 1
-
-# VALID: IPv4 string | EFFECT: inner IP src (for payloads that use IP inner)
 IPSEC_INNER_SRC   = "10.0.0.1"
-
-# VALID: IPv4 string or None | EFFECT: inner IP dst | PITFALL: None -> use target_ip
 IPSEC_INNER_DST   = None
-
-# VALID: 0-255 | EFFECT: inner IP proto | PITFALL: 6=TCP
 IPSEC_INNER_PROTO = 6
 
 # ─── Geneve (UDP 6081, RFC 8926) ───
-
-# VALID: 0..2^24-1 | EFFECT: Geneve VNI | PITFALL: 24-bit
 GENEVE_VNI              = 100
-
-# VALID: 0x0000-0xFFFF | EFFECT: inner protocol | PITFALL: 0x6558=Ethernet, 0x0800=IPv4
 GENEVE_PROTO            = 0x6558
-
-# VALID: MAC address string | EFFECT: inner Ethernet src MAC
 GENEVE_INNER_SRC_MAC    = "00:11:22:33:44:55"
-
-# VALID: MAC address string | EFFECT: inner Ethernet dst MAC
 GENEVE_INNER_DST_MAC    = "66:77:88:99:aa:bb"
-
-# VALID: IPv4 string, CIDR, list/tuple | EFFECT: inner IP src(s)
 GENEVE_INNER_IP_SRC     = "10.0.0.1"
-
-# VALID: IPv4 string, CIDR, list/tuple, or None | EFFECT: inner IP dst(s)
 GENEVE_INNER_IP_DST     = None
-
-# VALID: list of int 0-255 | EFFECT: inner IP TTLs to try
 GENEVE_INNER_IP_TTLS    = [64]
-
-# VALID: 0-255 | EFFECT: inner IP proto (6=TCP)
 GENEVE_INNER_IP_PROTO   = 6
 
 # ─── FOU / GUE (UDP FOU_PORT, RFC 6951) ───
-
-# VALID: 1-65535 | EFFECT: UDP destination port | PITFALL: 5555 = common FOU; 6081 = GUE
 FOU_PORT        = 5555
-
-# VALID: "fou" | "gue" | EFFECT: encapsulation style | PITFALL: "gue" adds 4-byte GUE header
 FOU_ENCAP       = "fou"
-
-# VALID: IPv4 string, CIDR, list/tuple | EFFECT: inner IP src(s)
 FOU_INNER_SRC   = "10.0.0.1"
-
-# VALID: IPv4 string, CIDR, list/tuple, or None | EFFECT: inner IP dst(s)
 FOU_INNER_DST   = None
-
-# VALID: list of int 0-255 | EFFECT: inner IP TTLs to try
 FOU_INNER_TTLS  = [64]
-
-# VALID: 0-255 | EFFECT: inner IP proto | PITFALL: 6=TCP, 4=IP-in-IP
 FOU_INNER_PROTO = 6
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-#  4. INNER IP OPTIONS  (for tunnel inner IP — COMPLETELY SEPARATE from outer)
+#  4. INNER IP OPTIONS
 # ═══════════════════════════════════════════════════════════════════════════
 
 # VALID: list of option names | empty list [] or ["none"] = plain inner IP
-# EXAMPLE: [] -> no inner options (plain inner IP)
-#          ["lsrr"] -> inner IP carries LSRR option (uses INNER_LSRR_ROUTERS)
-#          ["lsrr", "rr"] -> inner IP carries both (concatenated)
-# PITFALL: option bytes capped at 40 bytes and 4-byte aligned; IHL auto-recomputed (5..15)
 INNER_OPTIONS = []
 
-# VALID: tuple/list IPv4 | EFFECT: inner LSRR (131) router list
-# EXAMPLE: ("10.0.0.1", "192.168.99.2")
-# PITFALL: for a proper LSRR route, the LAST entry should be the inner IP dst
 INNER_LSRR_ROUTERS     = ("10.0.0.1", "10.0.0.2")
-
-# VALID: tuple/list IPv4 | EFFECT: inner SSRR (137) router list
 INNER_SSRR_ROUTERS     = ("10.0.0.1", "10.0.0.2")
-
-# VALID: tuple of IPv4 strings, max 9 slots | EFFECT: inner RR (7) initial slots
 INNER_RR_ADDRESSES     = ("0.0.0.0","0.0.0.0","0.0.0.0","0.0.0.0","0.0.0.0",
                           "0.0.0.0","0.0.0.0","0.0.0.0","0.0.0.0")
-
-# VALID: tuple of IPv4 strings, max 4 slots | EFFECT: inner TS (68) flag=3 slots
 INNER_TS_IP_ADDRESSES  = ("192.168.1.1", "192.168.1.2")
-
-# VALID: single IPv4 string | EFFECT: inner TR (82) originator IP
 INNER_TR_ORIGINATOR_IP = "192.168.1.1"
-
-# VALID: IPv4-format string | EFFECT: inner EIP (145) address field
 INNER_EIP_EXTENDED_IP  = "0.0.0.0"
-
-# VALID: True/False | EFFECT: True = partial (2-byte) EIP, False = full (4-byte)
 INNER_EIP_PARTIAL      = False
-
-# VALID: tuple of IPv4 strings, max 9 | EFFECT: inner SDB (149) destinations
 INNER_SDB_ADDRESSES    = ("10.0.0.1", "10.0.0.2")
-
-# VALID: single IPv4 string | EFFECT: inner UMP (152) upstream neighbor
 INNER_UMP_UPSTREAM_IP  = "10.0.0.1"
-
-# VALID: tuple of IPv4 strings, max 7 | EFFECT: inner CIPSO (134) tag 5 gateway IPs
 INNER_CIPSO_GATEWAYS   = ("10.0.0.1", "10.0.0.2")
 
 
@@ -533,25 +299,12 @@ INNER_CIPSO_GATEWAYS   = ("10.0.0.1", "10.0.0.2")
 #  5. PROBE BEHAVIOUR
 # ═══════════════════════════════════════════════════════════════════════════
 
-# VALID: int>=1 or dict | EFFECT: probes per proto combo | PITFALL: re-randomizes sport/seq
 PROBES_PER_PROTOCOL = 1
-
-# VALID: None or int | EFFECT: hard cap per proto | PITFALL: None = unlimited
 MAX_TOTAL_PROBES_PER_PROTOCOL = None
-
-# VALID: True/False | EFFECT: realistic SYN options | PITFALL: False = 20-byte TCP
 AUTO_TCP_OPTIONS = True
-
-# VALID: float sec | EFFECT: sleep between probes | PITFALL: None
 DELAY            = 0.0
-
-# VALID: None or iface name | EFFECT: send/sniff interface | PITFALL: wrong -> no replies
 IFACE            = None
-
-# VALID: True/False | EFFECT: print only | PITFALL: None
 DRY_RUN          = False
-
-# VALID: True/False | EFFECT: show legend line | PITFALL: False = silent
 SHOW_HINTS       = True
 
 
@@ -559,25 +312,16 @@ SHOW_HINTS       = True
 #  6. SPEED / RELIABILITY
 # ═══════════════════════════════════════════════════════════════════════════
 
-# VALID: int>=1 | EFFECT: concurrent targets | PITFALL: too high = drops; 1 = sequential
 THREADS = 50
-
-# VALID: float sec | EFFECT: per-probe reply wait | PITFALL: <1.0 misses slow replies
 TIMEOUT = 1.0
-
-# VALID: float sec | EFFECT: raw TCP capture window | PITFALL: too high = slow
 WAIT_TIME = 1.5
-
-# VALID: float sec | EFFECT: early capture exit | PITFALL: <0.2 truncates replies
 QUIET_EXIT = 0.5
 
 # VALID: int>=0 (0=off) | EFFECT: skip target after N silent probes
 # EXAMPLE: 0 -> disabled (DEFAULT): never give up on timeouts; required for TTL matrix scans
-#          4 -> stop after 4 consecutive timeouts (NOT recommended with TTL matrices;
-#               expected timeouts from malformed lengths/options will abort the matrix early)
+#          4 -> stop after 4 consecutive timeouts (NOT recommended with TTL matrices)
 # PITFALL: with LENGTH_MODES like pad500_zero, routers silently drop malformed IP.len=0
-#          packets -> timeouts are EXPECTED. If this is >0 the matrix aborts before
-#          outer TTL 2..10 or higher inner TTLs are sent.
+#          packets -> timeouts are EXPECTED. If >0 the matrix aborts early.
 MAX_CONSECUTIVE_TIMEOUTS = 0
 
 
@@ -585,10 +329,7 @@ MAX_CONSECUTIVE_TIMEOUTS = 0
 #  7. CROSS-PRODUCT MULTI-HOP
 # ═══════════════════════════════════════════════════════════════════════════
 
-# VALID: True/False | EFFECT: True -> cross-product multi-hop paths | False -> each IP separate single-router
 CROSS_PRODUCT_MULTI_HOP = True
-
-# VALID: int>=1 or None | EFFECT: cap total cross-product paths | PITFALL: None = unlimited
 MAX_CROSS_PRODUCT_PATHS = 100000
 
 
@@ -596,13 +337,8 @@ MAX_CROSS_PRODUCT_PATHS = 100000
 #  8. CHECKPOINT / RESUME
 # ═══════════════════════════════════════════════════════════════════════════
 
-# VALID: True/False | EFFECT: load checkpoint and skip completed units | PITFALL: stale skips if wrong config
 RESUME_SCAN = True
-
-# VALID: int>=1 | EFFECT: save every N completed units | PITFALL: large N loses more on crash
 CHECKPOINT_EVERY = 10
-
-# VALID: True/False | EFFECT: delete checkpoint on clean finish | PITFALL: False accumulates stale files
 CHECKPOINT_DELETE_ON_FINISH = True
 
 
@@ -610,50 +346,24 @@ CHECKPOINT_DELETE_ON_FINISH = True
 #  9. OUTPUT DIRECTORY & FILE HANDLING
 # ═══════════════════════════════════════════════════════════════════════════
 
-# VALID: path string | EFFECT: base directory for all scan outputs | PITFALL: created if missing
 OUTPUT_DIR              = "scan_outputs"
-
-# VALID: "none" | "timestamp" | "target" | "type" | "type_timestamp"
-# EFFECT:
-#   none            -> OUTPUT_DIR/<files>
-#   timestamp       -> OUTPUT_DIR/<YYYYMMDD_HHMMSS>/<files>       (new folder per run)
-#   target          -> OUTPUT_DIR/<target_ip>/<files>              (per target IP)
-#   type            -> OUTPUT_DIR/html/, OUTPUT_DIR/json/, ...     (per type)
-#   type_timestamp  -> OUTPUT_DIR/html/<ts>/, OUTPUT_DIR/json/<ts>/...
 OUTPUT_ORGANIZE         = "timestamp"
-
-# VALID: "new" | "overwrite" | "append"
-# EFFECT:
-#   new       -> if file exists, adds _2, _3, ... suffix to avoid collision
-#   overwrite -> replaces file (fresh write)
-#   append    -> adds new records to existing file
-# PITFALL: HTML cannot append meaningfully -> "append" treated as "overwrite"
 OUTPUT_MODE_HTML        = "overwrite"
 OUTPUT_MODE_JSON        = "overwrite"
 OUTPUT_MODE_CSV         = "append"
-
-# VALID: filenames (no path) | EFFECT: base filenames inside resolved folder
 HTML_REPORT_FILENAME    = "scan_report.html"
 JSON_REPORT_FILENAME    = "scan_results.json"
 CSV_REPORT_FILENAME     = "scan_results.csv"
-
-# Checkpoint at FIXED path (not affected by OUTPUT_ORGANIZE) so --resume works
-# across runs even in timestamp mode.
 CHECKPOINT_PATH         = "scan_outputs/scan_checkpoint.json"
-
-# VALID: True/False | EFFECT: print extra sorted console list views
-PRINT_SORTED_LISTS = True
+PRINT_SORTED_LISTS      = True
 
 
 # ═══════════════════ PROTOCOL ALIASES ═══════════════════
 
 _PROTOCOL_ALIASES = {
     "ipinip": 4, "ip-in-ip": 4, "ip_in_ip": 4,
-    # MPLS-in-IP (proto 137, RFC 4023)
     "mpls": 137, "mpls-in-ip": 137, "mpls_in_ip": 137,
-    # MPLS-over-GRE (proto 47, GRE proto type 0x8847)
     "mpls_gre": 3001, "mpls-over-gre": 3001, "mpls_over_gre": 3001,
-    # MPLS-over-UDP (proto 17, UDP dport 6635, RFC 7510)
     "mpls_udp": 3002, "mpls-over-udp": 3002, "mpls_over_udp": 3002,
     "etherip": 97, "ether-ip": 97,
     "gre": 47,
@@ -666,27 +376,26 @@ _PROTOCOL_ALIASES = {
     "fou": 7001, "gue": 7001, "fou-gue": 7001,
 }
 
-# Pseudo-protocol IDs that get wrapped in UDP (outer port varies — see _UDP_PORT_MAP)
-_UDP_TUNNEL_PSEUDO_PROTOS = {4789, 2152, 6081, 7001, 3002}
-
-# Pseudo-protocol IDs whose outer IP proto differs from the pseudo-ID itself
-# (used by build_probe to set IP(proto=…) correctly)
-_PSEUDO_OUTER_PROTO = {
-    4789: 17,    # VXLAN   -> UDP
-    2152: 17,    # GTP-U   -> UDP
-    6081: 17,    # Geneve  -> UDP
-    7001: 17,    # FOU/GUE -> UDP
-    3001: 47,    # MPLS-over-GRE -> IP proto 47 (GRE)
-    3002: 17,    # MPLS-over-UDP -> UDP
+_PROTO_FRIENDLY = {
+    0: "hopopt", 1: "icmp", 2: "igmp", 4: "ipinip", 6: "tcp", 17: "udp",
+    41: "ipv6", 47: "gre", 50: "esp", 51: "ah", 58: "icmpv6",
+    59: "no_next", 89: "ospf", 97: "etherip", 103: "pim", 112: "vrrp",
+    115: "l2tp", 132: "sctp", 136: "udplite", 137: "mpls",
+    2152: "gtp", 3001: "mpls_gre", 3002: "mpls_udp",
+    4789: "vxlan", 6081: "geneve", 7001: "fou_gue",
+    255: "reserved",
 }
 
-# Protocols that carry a *visible* inner IP header (tunnel builders that call
-# _make_inner_ip).  Includes the two new MPLS pseudo-IDs.
+_UDP_TUNNEL_PSEUDO_PROTOS = {4789, 2152, 6081, 7001, 3002}
+
+_PSEUDO_OUTER_PROTO = {
+    4789: 17, 2152: 17, 6081: 17, 7001: 17,
+    3001: 47, 3002: 17,
+}
+
 _TUNNEL_PROTOS_WITH_INNER = {
     4, 137, 97, 47, 115, 2152, 4789, 6081, 7001, 3001, 3002,
 }
-
-# ═══════════════════ INTERNAL STATE ═══════════════════
 
 SCAPY_OK = False
 GW_MAC = None
@@ -759,6 +468,15 @@ def _resolve_single_ip(val):
         return str(ipaddress.ip_address(s))
     except ValueError:
         return None
+
+
+def _proto_friendly(proto):
+    if proto is None:
+        return ""
+    try:
+        return _PROTO_FRIENDLY.get(int(proto), str(int(proto)))
+    except (ValueError, TypeError):
+        return str(proto)
 
 
 def _make_inner_ip(src_default, dst_default, proto):
@@ -1243,7 +961,6 @@ def _build_mpls_stack(labels, tc, label_ttl):
 
 
 def _inner_payload_for(proto, target, depth):
-    """Dispatch a builder for an inner-IP protocol."""
     if proto == 4:    return _ip_in_ip(target, depth)
     if proto == 137:  return _mpls_in_ip(target, depth)
     if proto == 47:   return _gre_ip(target, depth)
@@ -1262,12 +979,10 @@ def _ip_in_ip(target, _depth=0):
 
 
 def _mpls_in_ip(target, _depth=0):
-    """MPLS-in-IP (proto 137, RFC 4023): [MPLS stack] / IP(inner)."""
     if _depth > 2:
         return Raw(b"")
     labels = MPLS_LABELS if MPLS_LABELS else [100]
     stack = _build_mpls_stack(labels, MPLS_TC, MPLS_LABEL_TTL)
-
     inner_dst = MPLS_INNER_DST if MPLS_INNER_DST else target
     inner = _make_inner_ip(MPLS_INNER_SRC, inner_dst, MPLS_INNER_PROTO)
     inner_pl = _inner_payload_for(MPLS_INNER_PROTO, inner_dst, _depth + 1)
@@ -1275,8 +990,6 @@ def _mpls_in_ip(target, _depth=0):
 
 
 def _mpls_over_gre(target, _depth=0):
-    """MPLS-over-GRE (proto 47, GRE proto type 0x8847):
-       GRE(0x8847) / [MPLS stack] / IP(inner).  Outer IP(proto=47) added by build_probe."""
     if _depth > 2:
         return Raw(b"")
     flags = 0
@@ -1288,9 +1001,7 @@ def _mpls_over_gre(target, _depth=0):
         flags |= 0x1000
         body += struct.pack("!I", MPLS_GRE_SEQ & 0xFFFFFFFF)
 
-    # GRE protocol type 0x8847 = MPLS unicast
     gre_hdr = struct.pack("!HH", flags, 0x8847) + body
-
     labels = MPLS_GRE_LABELS if MPLS_GRE_LABELS else [100]
     stack = _build_mpls_stack(labels, MPLS_GRE_TC, MPLS_GRE_LABEL_TTL)
 
@@ -1301,8 +1012,6 @@ def _mpls_over_gre(target, _depth=0):
 
 
 def _mpls_over_udp(target, _depth=0):
-    """MPLS-over-UDP (RFC 7510): [MPLS stack] / IP(inner).
-       UDP(dport=MPLS_UDP_PORT) + IP(proto=17) added by build_probe."""
     if _depth > 2:
         return Raw(b"")
     labels = MPLS_UDP_LABELS if MPLS_UDP_LABELS else [100]
@@ -1447,7 +1156,6 @@ def _protocol_payload_dispatch(proto, target):
     if proto == 2152: return _gtp_u(target)
     if proto == 6081: return _geneve(target)
     if proto == 7001: return _fou_gue(target)
-    # New MPLS pseudo-IDs
     if proto == 3001: return _mpls_over_gre(target)
     if proto == 3002: return _mpls_over_udp(target)
     return Raw(_rand_bytes(random.choice([8, 12, 16, 24, 32])))
@@ -1967,6 +1675,26 @@ def _icmp_matches_us(pkt, our_sport):
     return True
 
 
+def _extract_icmp_quoted_proto(pkt):
+    """
+    Extract the IP protocol number from the quoted IP header carried inside
+    an ICMP error payload (ICMP type 3/11/12).  Returns (proto_num, name)
+    or (None, "") if not extractable.
+    """
+    try:
+        icmp = pkt[ICMP]
+        if icmp.type not in (3, 11, 12):
+            return None, ""
+        quoted = icmp.payload
+        q_ip = quoted.getlayer(IP)
+        if q_ip is None:
+            return None, ""
+        pnum = int(q_ip.proto)
+        return pnum, _proto_friendly(pnum)
+    except Exception:
+        return None, ""
+
+
 def _sr1_tunnel(pkt, timeout):
     captured = []
 
@@ -2026,6 +1754,11 @@ def _sr1_tunnel(pkt, timeout):
 
 
 def tcp_handshake(ip_dst, ttl, opt_final, ihl_mode, payload_pad, length_fn):
+    """Returns:
+        None -> timeout
+        ("ICMP", src, type, code, quoted_proto, quoted_proto_name) on ICMP
+        (sport, my_seq, their_seq) on TCP SYN-ACK
+    """
     if not GW_MAC:
         return None
     dport = TARGET_PORT
@@ -2044,8 +1777,9 @@ def tcp_handshake(ip_dst, ttl, opt_final, ihl_mode, payload_pad, length_fn):
     if r and r.haslayer(ICMP):
         if not _icmp_matches_us(r, sport):
             return None
+        qp, qpn = _extract_icmp_quoted_proto(r)
         return ("ICMP", r[IP].src if r.haslayer(IP) else "?",
-                r[ICMP].type, r[ICMP].code)
+                r[ICMP].type, r[ICMP].code, qp, qpn)
     if r is None or not r.haslayer(TCP) or (r[TCP].flags & 0x12) != 0x12:
         return None
 
@@ -2084,7 +1818,7 @@ def send_raw(payload, state, target_ip, ip_kw=None, payload_pad=0, length_fn=Non
     segments = {}
     last_rx = 0.0
     rst = fin = icmp = False
-    icmp_list = []
+    icmp_list = []   # (src, type, code, quoted_proto, quoted_proto_name)
 
     def contig(start):
         cur = start
@@ -2101,8 +1835,9 @@ def send_raw(payload, state, target_ip, ip_kw=None, payload_pad=0, length_fn=Non
                 if not _icmp_matches_us(p, sport):
                     continue
                 icmp = True
+                qp, qpn = _extract_icmp_quoted_proto(p)
                 icmp_list.append((p[IP].src if p.haslayer(IP) else "?",
-                                  p[ICMP].type, p[ICMP].code))
+                                  p[ICMP].type, p[ICMP].code, qp, qpn))
                 continue
             if not p.haslayer(TCP) or p[TCP].dport != sport:
                 continue
@@ -2141,8 +1876,6 @@ def send_raw(payload, state, target_ip, ip_kw=None, payload_pad=0, length_fn=Non
 
 def build_probe(target_ip, ip_dst, proto, ttl, opt_final, ihl,
                 payload_pad, length_fn, inner_ctx=None):
-    # Map pseudo-proto IDs → real outer IP proto (UDP tunnels = 17,
-    # MPLS-over-GRE pseudo-3001 = 47, MPLS-over-UDP pseudo-3002 = 17)
     outer_proto = _PSEUDO_OUTER_PROTO.get(proto, proto)
 
     if inner_ctx:
@@ -2156,14 +1889,10 @@ def build_probe(target_ip, ip_dst, proto, ttl, opt_final, ihl,
     finally:
         _clear_inner_context()
 
-    # Wrap UDP-based tunnels in UDP with the tunnel's well-known dst port
     if proto in _UDP_TUNNEL_PSEUDO_PROTOS:
         udp_map = {
-            4789: 4789,          # VXLAN
-            2152: 2152,          # GTP-U
-            6081: 6081,          # Geneve
-            7001: FOU_PORT,      # FOU/GUE
-            3002: MPLS_UDP_PORT, # MPLS-over-UDP (RFC 7510 default 6635)
+            4789: 4789, 2152: 2152, 6081: 6081, 7001: FOU_PORT,
+            3002: MPLS_UDP_PORT,
         }
         udp_dport = udp_map.get(proto, 4789)
         pl = UDP(sport=_rand_port(), dport=udp_dport) / pl
@@ -2369,7 +2098,7 @@ def _scan_one_target(target_ip, opt_name, router_set, proto_list, ihls, lengths)
     ttl = proto = ihl_mode = length_mode = None
     inner_ttl = inner_opt_name = inner_src = inner_dst = None
 
-    def _rec(outcome, detail="", peer=""):
+    def _rec(outcome, detail="", peer="", extra=None):
         entry = {
             "target": target_ip, "routers": list(router_set), "chain": chain,
             "option": opt_name, "proto": proto, "ttl": ttl,
@@ -2384,6 +2113,8 @@ def _scan_one_target(target_ip, opt_name, router_set, proto_list, ihls, lengths)
             entry["inner_dst"] = inner_dst
         if inner_opt_name is not None and inner_opt_name != "none":
             entry["inner_opt"] = inner_opt_name
+        if extra:
+            entry.update(extra)
         _record(entry)
 
     for proto in proto_list:
@@ -2464,10 +2195,18 @@ def _scan_one_target(target_ip, opt_name, router_set, proto_list, ihls, lengths)
                                 is_timeout = True
                                 _rec("timeout")
                             elif isinstance(st, tuple) and st and st[0] == "ICMP":
-                                _, src, t, c = st
-                                _out(f"[!] {pref} -> {_fmt_icmp(t, c)} from {src}")
+                                # ("ICMP", src, t, c[, qp, qpn])
+                                src = st[1]
+                                t = st[2]
+                                c = st[3]
+                                qp = st[4] if len(st) > 4 else None
+                                qpn = st[5] if len(st) > 5 else ""
+                                _out(f"[!] {pref} -> {_fmt_icmp(t, c)} from {src}"
+                                     + (f" (quoted={qpn})" if qpn else ""))
                                 _bump(router_hits, router_key, f"icmp{t}/{c}")
-                                _rec("icmp", _fmt_icmp(t, c), src)
+                                _rec("icmp", _fmt_icmp(t, c), src,
+                                     extra={"icmp_quoted_proto": qp,
+                                            "icmp_quoted_proto_name": qpn})
                             else:
                                 payload = b"\x16\x03\x01\x00\x2f" + _rand_bytes(47)
                                 ip_kw = dict(dst=ip_dst, ttl=ttl,
@@ -2478,17 +2217,25 @@ def _scan_one_target(target_ip, opt_name, router_set, proto_list, ihls, lengths)
                                 if resp == b"RST":
                                     _out(f"[!] {pref} -> TCP RST")
                                     _bump(router_hits, router_key, "rst")
-                                    _rec("rst")
+                                    _rec("rst", "", target_ip)
                                 elif resp == b"FIN":
                                     _out(f"[!] {pref} -> TCP FIN")
                                     _bump(router_hits, router_key, "fin")
-                                    _rec("fin")
+                                    _rec("fin", "", target_ip)
                                 elif resp == b"ICMP":
                                     if il:
-                                        src, t, c = il[-1]
-                                        _out(f"[!] {pref} -> {_fmt_icmp(t, c)} from {src}")
+                                        item = il[-1]
+                                        if len(item) >= 5:
+                                            src, t, c, qp, qpn = item[:5]
+                                        else:
+                                            src, t, c = item[:3]
+                                            qp, qpn = None, ""
+                                        _out(f"[!] {pref} -> {_fmt_icmp(t, c)} from {src}"
+                                             + (f" (quoted={qpn})" if qpn else ""))
                                         _bump(router_hits, router_key, f"icmp{t}/{c}")
-                                        _rec("icmp", _fmt_icmp(t, c), src)
+                                        _rec("icmp", _fmt_icmp(t, c), src,
+                                             extra={"icmp_quoted_proto": qp,
+                                                    "icmp_quoted_proto_name": qpn})
                                     else:
                                         _out(f"[!] {pref} -> ICMP")
                                         _rec("icmp")
@@ -2496,7 +2243,7 @@ def _scan_one_target(target_ip, opt_name, router_set, proto_list, ihls, lengths)
                                     responded += 1
                                     _out(f"[+] {pref} -> TCP {len(resp)}B")
                                     _bump(router_hits, router_key, "tcp")
-                                    _rec("tcp", f"{len(resp)}B")
+                                    _rec("tcp", f"{len(resp)}B", target_ip)
                                 else:
                                     _out(f"[ ] {pref} -> timeout")
                                     is_timeout = True
@@ -2525,25 +2272,33 @@ def _scan_one_target(target_ip, opt_name, router_set, proto_list, ihls, lengths)
                                 responded += 1
                                 src = resp[IP].src if resp.haslayer(IP) else "?"
                                 t, c = resp[ICMP].type, resp[ICMP].code
-                                _out(f"[!] {pref} act={actual_len} -> {_fmt_icmp(t, c)} from {src}")
+                                qp, qpn = _extract_icmp_quoted_proto(resp)
+                                _out(f"[!] {pref} act={actual_len} -> "
+                                     f"{_fmt_icmp(t, c)} from {src}"
+                                     + (f" (quoted={qpn})" if qpn else ""))
                                 _bump(router_hits, router_key, f"icmp{t}/{c}")
-                                _rec("icmp", _fmt_icmp(t, c), src)
+                                _rec("icmp", _fmt_icmp(t, c), src,
+                                     extra={"icmp_quoted_proto": qp,
+                                            "icmp_quoted_proto_name": qpn})
                             elif resp.haslayer(TCP):
                                 responded += 1
                                 _out(f"[+] {pref} act={actual_len} -> TCP flags={resp[TCP].flags}")
                                 _bump(router_hits, router_key, "tcp")
-                                _rec("tcp", f"flags={resp[TCP].flags}")
+                                _rec("tcp", f"flags={resp[TCP].flags}",
+                                     resp[IP].src if resp.haslayer(IP) else target_ip)
                             elif resp.haslayer(UDP):
                                 responded += 1
                                 _out(f"[+] {pref} act={actual_len} -> UDP")
                                 _bump(router_hits, router_key, "udp")
-                                _rec("udp")
+                                _rec("udp", "",
+                                     resp[IP].src if resp.haslayer(IP) else target_ip)
                             else:
                                 responded += 1
                                 summary_word = resp.summary().split()[0]
                                 _out(f"[+] {pref} act={actual_len} -> {summary_word}")
                                 _bump(router_hits, router_key, "other")
-                                _rec("other", summary_word)
+                                _rec("other", summary_word,
+                                     resp[IP].src if resp.haslayer(IP) else target_ip)
 
                             if DELAY > 0:
                                 time.sleep(DELAY)
@@ -2603,7 +2358,8 @@ def write_json_report(records, meta, path, mode="overwrite"):
 def write_csv_report(records, path, mode="overwrite"):
     fields = ["ts", "target", "chain", "option", "routers", "proto", "ttl",
               "ihl_mode", "length_mode", "outcome", "detail", "peer",
-              "inner_ttl", "inner_src", "inner_dst", "inner_opt"]
+              "inner_ttl", "inner_src", "inner_dst", "inner_opt",
+              "icmp_quoted_proto", "icmp_quoted_proto_name"]
     try:
         d = os.path.dirname(path)
         if d:
@@ -2692,6 +2448,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .b-timeout{background:var(--timeout);color:#e4e6eb;}
   .b-dry{background:var(--dry);}
   .b-gave_up{background:var(--rst);}
+  .b-yes{background:var(--ok);}
+  .b-no{background:var(--timeout);color:#e4e6eb;}
+  .b-proto{background:#42a5f5;color:#0f1117;}
   .count{color:var(--muted);font-size:12px;margin-left:8px;}
   svg{background:#0c0e13;border:1px solid var(--border);border-radius:6px;}
   .node-label{fill:var(--text);font-size:11px;font-family:Consolas,Menlo,monospace;}
@@ -2715,17 +2474,98 @@ const RECORDS = JSON.parse(document.getElementById('records-data').textContent);
 const META = JSON.parse(document.getElementById('meta-data').textContent);
 const OUTCOME_ORDER = ["tcp","udp","other","icmp","rst","fin","timeout","dry","gave_up"];
 
-function badge(o){ return '<span class="badge b-'+o+'">'+o+'</span>'; }
+function badge(o){
+  if(o===true || o==='yes') return '<span class="badge b-yes">YES</span>';
+  if(o===false || o==='no') return '<span class="badge b-no">NO</span>';
+  return '<span class="badge b-'+o+'">'+o+'</span>';
+}
 function uniq(arr){ return Array.from(new Set(arr)).sort(); }
 
+function isReach(r){
+  if(['timeout','dry','gave_up','build_error','send_error'].includes(r.outcome)) return false;
+  const dest = r.inner_dst || r.target;
+  if(r.peer && (r.peer === dest || r.peer === r.target)) {
+    if(r.outcome === 'icmp' && r.detail && r.detail.indexOf('ECHO_REPLY')>=0) return true;
+    if(r.outcome === 'icmp' && r.detail &&
+       (r.detail.indexOf('UNREACH')>=0 || r.detail.indexOf('TIMEX')>=0 || r.detail.indexOf('PARAMPROB')>=0)) return false;
+    if(['tcp','udp','other'].includes(r.outcome)) return true;
+  }
+  if(['tcp','udp','other'].includes(r.outcome) && !r.peer) return true;
+  return false;
+}
+
+function computeReachability(){
+  const groups = {};
+  RECORDS.forEach(r=>{
+    const key = r.target+'|'+r.proto+'|'+r.option+'|'+(r.routers||[]).join(',');
+    if(!groups[key]) groups[key] = {
+      target:r.target, proto:r.proto, option:r.option,
+      routers:r.routers||[], chain:r.chain||[], records:[]
+    };
+    groups[key].records.push(r);
+  });
+  const rows = Object.values(groups).map(g=>{
+    const recs = g.records.slice();
+    recs.sort((a,b)=> (a.ttl-b.ttl) || ((a.inner_ttl||0)-(b.inner_ttl||0)));
+    const reachRecs = recs.filter(isReach);
+    const reached = reachRecs.length > 0;
+    let ttl_reached = null;
+    if(reached) ttl_reached = Math.min(...reachRecs.map(r=>r.ttl));
+    let hop_before = null;
+    if(reached && ttl_reached !== null){
+      const before = recs.filter(r=> r.ttl < ttl_reached);
+      if(before.length){
+        const last = before[before.length-1];
+        hop_before = {
+          ip: last.peer,
+          detail: last.detail,
+          outcome: last.outcome,
+          ttl: last.ttl,
+          inner_ttl: last.inner_ttl,
+          quoted_proto_name: last.icmp_quoted_proto_name || ''
+        };
+      }
+    }
+    const lastRec = recs[recs.length-1] || {};
+    const outcomes = {};
+    recs.forEach(r=> outcomes[r.outcome]=(outcomes[r.outcome]||0)+1);
+    return {
+      target: g.target,
+      proto: g.proto,
+      option: g.option,
+      routers: (g.routers||[]).join(','),
+      chain: (g.chain||[]).join(' > '),
+      reached: reached,
+      ttl_reached: ttl_reached===null?'':ttl_reached,
+      hop_before_ip: hop_before && hop_before.ip ? hop_before.ip : '',
+      hop_before_detail: hop_before ? (hop_before.outcome + (hop_before.detail?' '+hop_before.detail:'')) : '',
+      hop_before_ttl: hop_before ? hop_before.ttl : '',
+      hop_before_quoted_proto: hop_before ? hop_before.quoted_proto_name : '',
+      last_peer: lastRec.peer || '',
+      last_outcome: lastRec.outcome || '',
+      sent: recs.length,
+      outcomes: Object.entries(outcomes).map(([k,v])=>k+':'+v).join(' ')
+    };
+  });
+  rows.sort((a,b)=> a.target.localeCompare(b.target) || a.proto-b.proto);
+  return rows;
+}
+
+const REACH_ROWS = computeReachability();
+const REACHED_COUNT = REACH_ROWS.filter(r=>r.reached).length;
+
 document.getElementById('meta-line').textContent =
-  'target='+JSON.stringify(META.config.target_ip)+'  gw='+META.config.gw_ip+
-  '  probes='+META.totals.sent+'  responded='+META.totals.responded+
+  'target='+JSON.stringify(META.config.target_ip)+
+  '  gw='+META.config.gw_ip+
+  '  probes='+META.totals.sent+
+  '  responded='+META.totals.responded+
   '  ttl_matrix='+META.config.ttl_matrix_mode+
+  '  reached='+REACHED_COUNT+'/'+REACH_ROWS.length+
   '  generated='+META.generated_at;
 
 const TABS = [
   {id:'topo', label:'Topology Diagram', render: renderTopology},
+  {id:'reach', label:'Destination Reachability', render: renderReachability},
   {id:'pathmap', label:'Path Mapping', render: renderPathMapping},
   {id:'ttlmatrix', label:'TTL Matrix', render: renderTTLMatrix},
   {id:'table', label:'Results Table', render: renderTable},
@@ -2829,6 +2669,42 @@ function buildFilterableTable(container, rows, columns, opts){
   redraw();
 }
 
+function renderReachability(container){
+  const rows = REACH_ROWS.map(r=>({
+    target:r.target,
+    proto:r.proto,
+    option:r.option,
+    routers:r.routers,
+    chain:r.chain,
+    reached:r.reached,
+    ttl_reached:r.ttl_reached,
+    hop_before_ip:r.hop_before_ip,
+    hop_before_detail:r.hop_before_detail,
+    hop_before_ttl:r.hop_before_ttl,
+    hop_before_quoted_proto:r.hop_before_quoted_proto,
+    last_peer:r.last_peer,
+    last_outcome:r.last_outcome,
+    sent:r.sent,
+    outcomes:r.outcomes
+  }));
+  buildFilterableTable(container, rows, [
+    {key:'target', label:'Target'},
+    {key:'proto', label:'Proto', filter:'select'},
+    {key:'option', label:'Option', filter:'select'},
+    {key:'chain', label:'Chain'},
+    {key:'reached', label:'Reached', filter:'select', badge:true},
+    {key:'ttl_reached', label:'TTL Reached', filter:'select'},
+    {key:'hop_before_ip', label:'Hop Before IP'},
+    {key:'hop_before_ttl', label:'Hop Before TTL'},
+    {key:'hop_before_detail', label:'Hop Before Detail'},
+    {key:'hop_before_quoted_proto', label:'Hop Before Quoted Proto', filter:'select'},
+    {key:'last_peer', label:'Last Peer'},
+    {key:'last_outcome', label:'Last Outcome', filter:'select'},
+    {key:'sent', label:'Sent'},
+    {key:'outcomes', label:'Outcomes'},
+  ], {defaultSort:'target'});
+}
+
 function renderTTLMatrix(container){
   const by = {};
   RECORDS.forEach(r=>{
@@ -2836,11 +2712,16 @@ function renderTTLMatrix(container){
     if(!by[key]) by[key] = {
       proto: r.proto, ttl: r.ttl,
       inner_ttl: r.inner_ttl==null?'':r.inner_ttl,
-      sent: 0, responded: 0, outcomes: {}
+      sent: 0, responded: 0, reached: 0,
+      srcs: new Set(), dsts: new Set(), quoted: new Set(), outcomes: {}
     };
     by[key].sent++;
     by[key].outcomes[r.outcome] = (by[key].outcomes[r.outcome]||0)+1;
     if(['tcp','udp','other','icmp'].includes(r.outcome)) by[key].responded++;
+    if(isReach(r)) by[key].reached++;
+    if(r.peer) by[key].srcs.add(r.peer);
+    if(r.target) by[key].dsts.add(r.target);
+    if(r.icmp_quoted_proto_name) by[key].quoted.add(r.icmp_quoted_proto_name);
   });
   const rows = Object.values(by).map(r=>({
     proto: r.proto,
@@ -2848,6 +2729,10 @@ function renderTTLMatrix(container){
     inner_ttl: r.inner_ttl,
     sent: r.sent,
     responded: r.responded,
+    reached: r.reached,
+    srcs: Array.from(r.srcs).join(', '),
+    dsts: Array.from(r.dsts).join(', '),
+    quoted: Array.from(r.quoted).join(', '),
     outcomes: Object.entries(r.outcomes).map(([k,v])=>k+':'+v).join(' ')
   }));
   rows.sort((a,b)=>{
@@ -2861,23 +2746,41 @@ function renderTTLMatrix(container){
     {key:'inner_ttl', label:'Inner TTL', filter:'select'},
     {key:'sent', label:'Sent'},
     {key:'responded', label:'Responded'},
+    {key:'reached', label:'Reached'},
+    {key:'srcs', label:'Responder IPs'},
+    {key:'dsts', label:'Dest IPs'},
+    {key:'quoted', label:'ICMP Quoted Proto', filter:'select'},
     {key:'outcomes', label:'Outcomes'},
   ], {defaultSort:'proto'});
 }
 
 function renderTable(container){
   const rows = RECORDS.map(r=>({
-    target:r.target, chain:(r.chain||[]).join(' > '), option:r.option,
-    proto:r.proto, ttl:r.ttl,
+    target:r.target,
+    chain:(r.chain||[]).join(' > '),
+    option:r.option,
+    proto:r.proto,
+    ttl:r.ttl,
     inner_ttl:r.inner_ttl==null?'':r.inner_ttl,
     inner_src:r.inner_src||'',
     inner_dst:r.inner_dst||'',
     inner_opt:r.inner_opt||'',
-    ihl_mode:r.ihl_mode, length_mode:r.length_mode,
-    outcome:r.outcome, detail:r.detail||'', peer:r.peer||''
+    src:r.peer||'',
+    dest:r.target||'',
+    reach:isReach(r),
+    icmp_quoted_proto:r.icmp_quoted_proto==null?'':r.icmp_quoted_proto,
+    icmp_quoted_proto_name:r.icmp_quoted_proto_name||'',
+    ihl_mode:r.ihl_mode,
+    length_mode:r.length_mode,
+    outcome:r.outcome,
+    detail:r.detail||'',
+    peer:r.peer||''
   }));
   buildFilterableTable(container, rows, [
     {key:'target', label:'Target'},
+    {key:'dest', label:'Dest'},
+    {key:'src', label:'Src / Responder'},
+    {key:'reach', label:'Reached', filter:'select', badge:true},
     {key:'chain', label:'Path'},
     {key:'option', label:'Option', filter:'select'},
     {key:'proto', label:'Proto', filter:'select'},
@@ -2886,6 +2789,8 @@ function renderTable(container){
     {key:'inner_src', label:'Inner Src'},
     {key:'inner_dst', label:'Inner Dst'},
     {key:'inner_opt', label:'Inner Opt', filter:'select'},
+    {key:'icmp_quoted_proto_name', label:'ICMP Quoted Proto', filter:'select'},
+    {key:'icmp_quoted_proto', label:'Quoted Proto #'},
     {key:'ihl_mode', label:'IHL'},
     {key:'length_mode', label:'Len Mode', filter:'select'},
     {key:'outcome', label:'Outcome', filter:'select', badge:true},
@@ -2897,8 +2802,9 @@ function renderTable(container){
 function renderTargetSummary(container){
   const by = {};
   RECORDS.forEach(r=>{
-    if(!by[r.target]) by[r.target] = {target:r.target, sent:0};
+    if(!by[r.target]) by[r.target] = {target:r.target, sent:0, reached:0};
     by[r.target].sent++;
+    if(isReach(r)) by[r.target].reached++;
     by[r.target][r.outcome] = (by[r.target][r.outcome]||0)+1;
   });
   const rows = Object.values(by).map(r=>{
@@ -2908,6 +2814,7 @@ function renderTargetSummary(container){
   buildFilterableTable(container, rows, [
     {key:'target', label:'Target'},
     {key:'sent', label:'Sent'},
+    {key:'reached', label:'Reached Probes'},
     ...OUTCOME_ORDER.map(o=>({key:o, label:o}))
   ], {defaultSort:'sent'});
 }
@@ -2930,18 +2837,34 @@ function renderRouterHits(container){
 function renderIcmp(container){
   const by = {};
   RECORDS.filter(r=>r.outcome==='icmp').forEach(r=>{
-    const k = r.detail || 'ICMP';
-    if(!by[k]) by[k] = {detail:k, count:0, targets:new Set()};
+    const qpn = r.icmp_quoted_proto_name || 'unknown';
+    const k = (r.detail || 'ICMP')+' | quoted='+qpn;
+    if(!by[k]) by[k] = {
+      detail:r.detail||'ICMP',
+      quoted_proto_name: qpn,
+      quoted_proto_num: r.icmp_quoted_proto==null?'':r.icmp_quoted_proto,
+      count:0, targets:new Set(), peers:new Set()
+    };
     by[k].count++;
     by[k].targets.add(r.target);
+    if(r.peer) by[k].peers.add(r.peer);
   });
   const rows = Object.values(by).map(r=>({
-    detail:r.detail, count:r.count, targets:Array.from(r.targets).join(', ')
+    detail:r.detail,
+    quoted_proto_name:r.quoted_proto_name,
+    quoted_proto_num:r.quoted_proto_num,
+    count:r.count,
+    targets:Array.from(r.targets).join(', '),
+    peers:Array.from(r.peers).join(', ')
   }));
+  rows.sort((a,b)=> b.count - a.count);
   buildFilterableTable(container, rows, [
     {key:'detail', label:'ICMP Type/Code'},
+    {key:'quoted_proto_name', label:'ICMP Quoted Proto', filter:'select'},
+    {key:'quoted_proto_num', label:'Quoted Proto #'},
     {key:'count', label:'Count'},
     {key:'targets', label:'Targets Seen On'},
+    {key:'peers', label:'Responders'},
   ], {defaultSort:'count'});
 }
 
@@ -2965,18 +2888,26 @@ function renderPathMapping(container){
   const by = {};
   RECORDS.forEach(r=>{
     const chain = (r.chain||[]).join(' -> ');
-    if(!by[chain]) by[chain] = {chain, option:r.option, total:0};
+    if(!by[chain]) by[chain] = {chain, option:r.option, total:0, reached:0, quoted:new Set()};
     by[chain].total++;
+    if(isReach(r)) by[chain].reached++;
+    if(r.icmp_quoted_proto_name) by[chain].quoted.add(r.icmp_quoted_proto_name);
     by[chain][r.outcome] = (by[chain][r.outcome]||0)+1;
   });
   const rows = Object.values(by).map(r=>{
     OUTCOME_ORDER.forEach(o=>{ if(r[o]===undefined) r[o]=0; });
-    return r;
+    return {
+      chain:r.chain, option:r.option, total:r.total, reached:r.reached,
+      quoted: Array.from(r.quoted).join(', '),
+      ...Object.fromEntries(OUTCOME_ORDER.map(o=>[o, r[o]||0]))
+    };
   });
   buildFilterableTable(container, rows, [
     {key:'chain', label:'Path (gateway > routers > target)'},
     {key:'option', label:'Option', filter:'select'},
     {key:'total', label:'Total'},
+    {key:'reached', label:'Reached'},
+    {key:'quoted', label:'ICMP Quoted Proto', filter:'select'},
     ...OUTCOME_ORDER.map(o=>({key:o, label:o})),
   ], {defaultSort:'total'});
 }
@@ -3076,7 +3007,7 @@ function renderTopology(container){
   draw();
 }
 
-showTab('topo');
+showTab('reach');
 </script>
 </body>
 </html>
