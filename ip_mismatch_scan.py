@@ -74,7 +74,7 @@ if OS_NAME == "Windows":
 # EXAMPLE: "192.31.242.45" or "192.31.242.0/24" or ["1.2.3.4","10.0.0.0/30"]
 # EFFECT: dest IP(s) of every probe — subnet expands per-IP
 # PITFALL: private IP may not route; CIDR capped by MAX_TARGET_HOSTS
-TARGET_IP        = "10.219.18.0/24",
+TARGET_IP        = "192.31.242.65"
 
 # VALID: 1-65535 | EFFECT: TCP dport for proto 6 | PITFALL: closed -> RST / ICMP 3/3
 TARGET_PORT      = 443
@@ -83,7 +83,7 @@ TARGET_PORT      = 443
 # EXAMPLE: [1,2,3,4] or "1,2,3,4" or "1-10,32,64,128,255" or "1-8,64" or 64
 # EFFECT:  one probe set per TTL; hop replies via ICMP 11/0
 # PITFALL: TTL=1 only hits gateway; higher TTL needed for far hops; max 255
-TTL_LIST         = "1-15"
+TTL_LIST         = "1-10"
 
 # VALID: "all" | list of ints | comma string | list mixing ints and named aliases
 # ALIASES: ipinip(4) mpls(137) mpls_gre(3001) mpls_udp(3002)
@@ -92,7 +92,7 @@ TTL_LIST         = "1-15"
 # EXAMPLE: [1] | "1,6,17" | ["ipinip","mpls"] | ["mpls_gre","mpls_udp"]
 # EFFECT:  auto L4 payload per proto; named aliases route to tunnel builders
 # PITFALL: "all" = slow; UDP tunnels use pseudo-proto IDs
-PROTOCOLS        = [1,6,17]
+PROTOCOLS        = [1]
 
 # VALID: auto | one_by_one | combined
 # EFFECT: non-cross-product expansion of router sets
@@ -109,189 +109,411 @@ MAX_TARGET_HOSTS = 100000
 MAX_INNER_HOSTS  = 100000
 
 # VALID: "cross" | "outer_only"
-# EFFECT: how TTL_LIST × tunnel *_INNER_TTLS combine for TUNNEL protocols
+# EXAMPLE: "cross"      -> tunnel probes iterate outer_ttl × inner_ttl (full matrix)
+#          "outer_only" -> tunnel probes use outer TTL only; inner TTL collapsed
+# EFFECT:  how TTL_LIST and tunnel *_INNER_TTLS combine for TUNNEL protocols
+#          (non-tunnel protocols always use outer TTL only)
+# PITFALL: "cross" multiplies probes = |TTL_LIST| × |inner_ttls| × |opts| × |src| × |dst|
 TTL_MATRIX_MODE  = "cross"
 
-# VALID: True/False | EFFECT: print TTL matrix preview at startup
+# VALID: True/False | EFFECT: print TTL matrix preview (grouped per outer_ttl) at startup
 PRINT_TTL_MATRIX = True
 
-# VALID: True/False | EFFECT: dump the FULL TTL matrix (every pair) at startup
+# VALID: True/False
+# EFFECT: if True, dump the FULL TTL matrix (every pair) at startup.
+#         Leave False for large matrices — the grouped summary is usually enough.
+# PITFALL: a 20×20 matrix = 400 lines
 PRINT_TTL_MATRIX_FULL = False
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-#  2. OUTER IPv4 OPTIONS
+#  2. OUTER IPv4 OPTIONS  (apply to OUTER IP header of every probe)
 # ═══════════════════════════════════════════════════════════════════════════
 
-# VALID: list of option names or "all"
+# VALID: list of option names or "all":
+#   IP-address dynamic: lsrr, ssrr, rr, ts_ip, tr, eip, sdb, ump, cipso
+#   Padding:            none, nop, eol, eool
+#   Measurement:        ts (68, timestamps only — flag=0), zsu (10)
+#   Active prod:        ra (148 Router Alert)
+#   Security:           sec (130), esec (133)
+#   Flow:               finn (205), imitd (144), qs (25)
+#   Experimental:       exp30, exp94, exp158, exp222
+#   Deprecated:         sid, mtup, mtur, visa, encode, addext, dps
+#   Unassigned:         unassigned150
+#   Malformed:          malformed, unknown
 OPTIONS          = ["lsrr"]
 
-# VALID: auto|min|max|int 5..15 | EFFECT: header length
+# VALID: auto|min|max|int 5..15 | EFFECT: header length | PITFALL: min/max with options = mismatch
 IHL_MODES        = ["auto"]
 
 # VALID: actual|minus4|plus4|zero|header20|max|pad<N>_exact/minus/plus/zero|mingled
-LENGTH_MODES     = ["actual"]
+LENGTH_MODES     = ["pad500_zero"]
 
-# VALID: True/False | EFFECT: False keeps wire dst=TARGET_IP
+# VALID: True/False | EFFECT: False keeps wire dst=TARGET_IP | PITFALL: True swaps dst
 AUTO_LSRR_SWAP   = False
 
-# VALID: tuple/list IPv4 or CIDR | EFFECT: LSRR (131) router list
-LSRR_ROUTERS     = ("10.219.18.0/24","10.200.112.86",)
+# VALID: tuple/list IPv4 or CIDR | EFFECT: LSRR (131) router list | PITFALL: CIDR expands per ROUTER_MODE
+LSRR_ROUTERS     = ("62.115.124.0/24",)
 
-# VALID: tuple/list IPv4 or CIDR | EFFECT: SSRR (137) router list
+# VALID: tuple/list IPv4 or CIDR | EFFECT: SSRR (137) router list | PITFALL: must match adjacency
 SSRR_ROUTERS     = ("10.0.0.1", "10.0.0.2")
 
-# VALID: tuple of IPv4 strings, max 9 slots | EFFECT: RR (7) initial slots
+# VALID: tuple of IPv4 strings, max 9 slots | EFFECT: RR (7) Record Route initial slots
 RR_ADDRESSES     = ("0.0.0.0","0.0.0.0","0.0.0.0","0.0.0.0","0.0.0.0",
                     "0.0.0.0","0.0.0.0","0.0.0.0","0.0.0.0")
 
-# VALID: tuple of IPv4 strings, max 4 slots | EFFECT: TS (68) flag=3 slots
+# VALID: tuple of IPv4 strings, max 4 slots | EFFECT: TS (68) flag=3 prespecified IP slots
 TS_IP_ADDRESSES  = ("192.168.1.1", "192.168.1.2")
 
-# VALID: single IPv4 string | EFFECT: TR (82) originator IP
+# VALID: single IPv4 string | EFFECT: TR (82, RFC 1393) Traceroute originator IP
 TR_ORIGINATOR_IP = "192.168.1.1"
 
-# VALID: IPv4-format string | EFFECT: EIP (145) address field
+# VALID: IPv4-format string | EFFECT: EIP (145, RFC 1385) address field | PITFALL: routers reject -> ICMP 12
 EIP_EXTENDED_IP  = "0.0.0.0"
 
-# VALID: True/False | EFFECT: True = partial (2-byte) EIP
+# VALID: True/False | EFFECT: True = partial (2-byte) EIP, False = full (4-byte) EIP
 EIP_PARTIAL      = False
 
-# VALID: tuple of IPv4 strings, max 9 | EFFECT: SDB (149) destinations
+# VALID: tuple of IPv4 strings, max 9 | EFFECT: SDB (149) Selective Directed Broadcast destinations
 SDB_ADDRESSES    = ("10.0.0.1", "10.0.0.2")
 
-# VALID: single IPv4 string | EFFECT: UMP (152) upstream neighbor
+# VALID: single IPv4 string | EFFECT: UMP (152) Upstream Multicast Packet upstream neighbor
 UMP_UPSTREAM_IP  = "10.0.0.1"
 
-# VALID: tuple of IPv4 strings, max 7 | EFFECT: CIPSO (134) tag 5 gateway IPs
+# VALID: tuple of IPv4 strings, max 7 | EFFECT: CIPSO (134) tag 5 (Routing) gateway IPs
 CIPSO_GATEWAYS   = ("10.0.0.1", "10.0.0.2")
 
 
 # ═══════════════════════════════════════════════════════════════════════════
 #  3. TUNNELING PROTOCOLS
+#
+#  Add aliases to PROTOCOLS:
+#    ipinip, mpls, mpls_gre, mpls_udp, etherip, gre, l2tp,
+#    ipsec, ipsec_ah, vxlan, gtp, geneve, fou, gue
+#
+#  *_INNER_SRC / *_INNER_DST accept: single IP | CIDR | list | tuple
+#  *_INNER_TTLS are ARRAYS — each value is a separate inner TTL.
 # ═══════════════════════════════════════════════════════════════════════════
 
 # ─── IP-in-IP (proto 4, RFC 2003) ───
+
+# VALID: IPv4 string, CIDR, or list/tuple of either
+# EXAMPLE: "10.0.0.1" | "10.0.0.0/30" | ("10.0.0.1","10.0.0.2")
+# EFFECT: inner IP src(s); CIDR expands per-IP (capped by MAX_INNER_HOSTS)
+# PITFALL: private may not route; too-wide CIDR is slow
 IPINIP_INNER_SRC     = "10.0.0.1"
+
+# VALID: IPv4 string, CIDR, list/tuple of either, or None
+# EXAMPLE: None | "10.0.0.2" | "10.0.0.0/30"
+# EFFECT: inner IP dst(s); None -> use target_ip
+# PITFALL: CIDR expands per-IP
 IPINIP_INNER_DST     = None
+
+# VALID: list of int 0-255 | EFFECT: inner IP TTLs to try | PITFALL: 0 dies at sender
 IPINIP_INNER_TTLS    = [64]
+
+# VALID: 0-255 | EFFECT: inner IP proto | PITFALL: 4 = nested IP-in-IP (depth-limited)
 IPINIP_INNER_PROTO   = 6
 
 # ─── MPLS-in-IP (IP proto 137, RFC 4023) ───
+
+# VALID: IPv4 string, CIDR, list/tuple | EFFECT: inner IP src(s)
 MPLS_INNER_SRC       = "10.0.0.1"
+
+# VALID: IPv4 string, CIDR, list/tuple, or None | EFFECT: inner IP dst(s)
 MPLS_INNER_DST       = None
+
+# VALID: list of ints 0..2^20-1 | EFFECT: MPLS label stack | PITFALL: bottom-of-stack auto-set
 MPLS_LABELS          = [100]
+
+# VALID: 0-7 | EFFECT: MPLS traffic class (3-bit) | PITFALL: ignored by most routers
 MPLS_TC              = 0
+
+# VALID: 0-255 | EFFECT: MPLS label TTL (8-bit) | PITFALL: 0 dies at first hop
 MPLS_LABEL_TTL       = 64
+
+# VALID: list of int 0-255 | EFFECT: inner IP TTLs to try | PITFALL: 0 dies at sender
 MPLS_INNER_TTLS      = [64]
+
+# VALID: 0-255 | EFFECT: inner IP proto after MPLS stack | PITFALL: 4=IP-in-IP, 6=TCP
 MPLS_INNER_PROTO     = 4
 
 # ─── MPLS-over-GRE (IP proto 47, GRE proto type 0x8847) ───
+#
+# Wire format:  IP(proto=47) / GRE(proto_type=0x8847) / [MPLS label stack] / IP(inner)
+#
+# GRE Protocol Type 0x8847 = MPLS unicast
+# GRE Protocol Type 0x8848 = MPLS multicast
+
+# VALID: IPv4 string, CIDR, list/tuple | EFFECT: inner IP src(s)
 MPLS_GRE_INNER_SRC     = "10.0.0.1"
+
+# VALID: IPv4 string, CIDR, list/tuple, or None | EFFECT: inner IP dst(s)
 MPLS_GRE_INNER_DST     = None
+
+# VALID: list of int 0-255 | EFFECT: inner IP TTLs to try | PITFALL: 0 dies at sender
 MPLS_GRE_INNER_TTLS    = [64]
+
+# VALID: 0-255 | EFFECT: inner IP proto after MPLS stack | PITFALL: 4=IP-in-IP, 6=TCP
 MPLS_GRE_INNER_PROTO   = 4
+
+# VALID: 32-bit int or None | EFFECT: GRE Key field | PITFALL: None = omit Key field
 MPLS_GRE_KEY           = 0x00000001
+
+# VALID: 32-bit int or None | EFFECT: GRE Sequence field | PITFALL: None = omit Seq field
 MPLS_GRE_SEQ           = None
+
+# VALID: list of ints 0..2^20-1 | EFFECT: MPLS label stack for MPLS-over-GRE
 MPLS_GRE_LABELS        = [100]
+
+# VALID: 0-7 | EFFECT: MPLS traffic class (3-bit)
 MPLS_GRE_TC            = 0
+
+# VALID: 0-255 | EFFECT: MPLS label TTL (8-bit) | PITFALL: 0 dies at first hop
 MPLS_GRE_LABEL_TTL     = 64
 
 # ─── MPLS-over-UDP (IP proto 17, UDP dst port 6635, RFC 7510) ───
+#
+# Wire format:  IP(proto=17) / UDP(dport=6635) / [MPLS label stack] / IP(inner)
+#
+# RFC 7510 default UDP dst port: 6635 (MPLS-in-UDP well-known)
+
+# VALID: 1-65535 | EFFECT: UDP destination port | PITFALL: 6635 = RFC 7510 default
 MPLS_UDP_PORT          = 6635
+
+# VALID: IPv4 string, CIDR, list/tuple | EFFECT: inner IP src(s)
 MPLS_UDP_INNER_SRC     = "10.0.0.1"
+
+# VALID: IPv4 string, CIDR, list/tuple, or None | EFFECT: inner IP dst(s)
 MPLS_UDP_INNER_DST     = None
+
+# VALID: list of int 0-255 | EFFECT: inner IP TTLs to try | PITFALL: 0 dies at sender
 MPLS_UDP_INNER_TTLS    = [64]
+
+# VALID: 0-255 | EFFECT: inner IP proto after MPLS stack | PITFALL: 4=IP-in-IP, 6=TCP
 MPLS_UDP_INNER_PROTO   = 4
+
+# VALID: list of ints 0..2^20-1 | EFFECT: MPLS label stack for MPLS-over-UDP
 MPLS_UDP_LABELS        = [100]
+
+# VALID: 0-7 | EFFECT: MPLS traffic class (3-bit)
 MPLS_UDP_TC            = 0
+
+# VALID: 0-255 | EFFECT: MPLS label TTL (8-bit) | PITFALL: 0 dies at first hop
 MPLS_UDP_LABEL_TTL     = 64
 
 # ─── EtherIP (proto 97, RFC 3378) ───
+
+# VALID: MAC address string | EFFECT: inner Ethernet src MAC | PITFALL: must be valid 6-byte MAC
 ETHERIP_INNER_SRC_MAC   = "00:11:22:33:44:55"
+
+# VALID: MAC address string | EFFECT: inner Ethernet dst MAC | PITFALL: must be valid 6-byte MAC
 ETHERIP_INNER_DST_MAC   = "66:77:88:99:aa:bb"
+
+# VALID: 0x0000-0xFFFF | EFFECT: inner EtherType | PITFALL: 0x0800=IPv4, 0x86DD=IPv6
 ETHERIP_INNER_ETHERTYPE = 0x0800
+
+# VALID: IPv4 string, CIDR, list/tuple | EFFECT: inner IP src(s) inside Ethernet frame
 ETHERIP_INNER_IP_SRC    = "10.0.0.1"
+
+# VALID: IPv4 string, CIDR, list/tuple, or None | EFFECT: inner IP dst(s)
 ETHERIP_INNER_IP_DST    = None
+
+# VALID: list of int 0-255 | EFFECT: inner IP TTLs to try
 ETHERIP_INNER_IP_TTLS   = [64]
+
+# VALID: 0-255 | EFFECT: inner IP proto (6=TCP, 17=UDP, 4=IP-in-IP)
 ETHERIP_INNER_IP_PROTO  = 6
 
-# ─── GRE (proto 47, RFC 2784 / 2890) ───
+# ─── GRE (proto 47, RFC 2784 / 2890, GRE proto type 0x0800 IPv4) ───
+
+# VALID: 32-bit int or None | EFFECT: GRE Key field | PITFALL: None = omit Key field
 GRE_KEY         = 0x00000001
+
+# VALID: 32-bit int or None | EFFECT: GRE Sequence field | PITFALL: None = omit Seq field
 GRE_SEQ         = None
+
+# VALID: IPv4 string, CIDR, list/tuple | EFFECT: inner IP src(s)
 GRE_INNER_SRC   = "10.0.0.1"
+
+# VALID: IPv4 string, CIDR, list/tuple, or None | EFFECT: inner IP dst(s)
 GRE_INNER_DST   = None
+
+# VALID: list of int 0-255 | EFFECT: inner IP TTLs to try
 GRE_INNER_TTLS  = [64]
+
+# VALID: 0-255 | EFFECT: inner IP proto | PITFALL: 4=IP-in-IP, 6=TCP, 17=UDP
 GRE_INNER_PROTO = 6
 
 # ─── VXLAN (UDP 4789, RFC 7348) ───
+
+# VALID: 0..2^24-1 | EFFECT: VXLAN Network Identifier | PITFALL: 24-bit; higher values masked
 VXLAN_VNI              = 100
+
+# VALID: MAC address string | EFFECT: inner Ethernet src MAC
 VXLAN_INNER_SRC_MAC    = "00:11:22:33:44:55"
+
+# VALID: MAC address string | EFFECT: inner Ethernet dst MAC
 VXLAN_INNER_DST_MAC    = "66:77:88:99:aa:bb"
+
+# VALID: 0x0000-0xFFFF | EFFECT: inner EtherType | PITFALL: 0x0800=IPv4
 VXLAN_INNER_ETHERTYPE  = 0x0800
+
+# VALID: IPv4 string, CIDR, list/tuple | EFFECT: inner IP src(s)
 VXLAN_INNER_IP_SRC     = "10.0.0.1"
+
+# VALID: IPv4 string, CIDR, list/tuple, or None | EFFECT: inner IP dst(s)
 VXLAN_INNER_IP_DST     = None
+
+# VALID: list of int 0-255 | EFFECT: inner IP TTLs to try
 VXLAN_INNER_IP_TTLS    = [64]
+
+# VALID: 0-255 | EFFECT: inner IP proto (6=TCP)
 VXLAN_INNER_IP_PROTO   = 6
 
 # ─── GTP-U (UDP 2152, 3GPP TS 29.281) ───
+
+# VALID: 32-bit int | EFFECT: Tunnel Endpoint ID | PITFALL: 0 = default TEID
 GTP_TEID        = 0x00000001
+
+# VALID: IPv4 string, CIDR, list/tuple | EFFECT: inner IP src(s)
 GTP_INNER_SRC   = "10.0.0.1"
+
+# VALID: IPv4 string, CIDR, list/tuple, or None | EFFECT: inner IP dst(s)
 GTP_INNER_DST   = None
+
+# VALID: list of int 0-255 | EFFECT: inner IP TTLs to try
 GTP_INNER_TTLS  = [64]
+
+# VALID: 0-255 | EFFECT: inner IP proto | PITFALL: 6=TCP, 17=UDP
 GTP_INNER_PROTO = 6
 
 # ─── L2TPv3 (proto 115, RFC 3931) ───
+
+# VALID: 32-bit int | EFFECT: Session ID | PITFALL: 0 = control connection
 L2TP_SESSION_ID  = 0x00000001
+
+# VALID: None or hex string (4/8 bytes) | EFFECT: Cookie field | PITFALL: "01020304" = 4 bytes
 L2TP_COOKIE      = None
+
+# VALID: IPv4 string, CIDR, list/tuple | EFFECT: inner IP src(s)
 L2TP_INNER_SRC   = "10.0.0.1"
+
+# VALID: IPv4 string, CIDR, list/tuple, or None | EFFECT: inner IP dst(s)
 L2TP_INNER_DST   = None
+
+# VALID: list of int 0-255 | EFFECT: inner IP TTLs to try
 L2TP_INNER_TTLS  = [64]
+
+# VALID: 0-255 | EFFECT: inner IP proto | PITFALL: 6=TCP
 L2TP_INNER_PROTO = 6
 
-# ─── IPsec ESP (proto 50) / AH (proto 51) ───
+# ─── IPsec ESP (proto 50) / AH (proto 51) — no visible inner IP ───
+
+# VALID: 32-bit int | EFFECT: Security Parameters Index | PITFALL: 0 = invalid
 IPSEC_SPI         = 0x00001001
+
+# VALID: 32-bit int | EFFECT: Sequence number | PITFALL: anti-replay usually rejects 0
 IPSEC_SEQ         = 1
+
+# VALID: IPv4 string | EFFECT: inner IP src (for payloads that use IP inner)
 IPSEC_INNER_SRC   = "10.0.0.1"
+
+# VALID: IPv4 string or None | EFFECT: inner IP dst | PITFALL: None -> use target_ip
 IPSEC_INNER_DST   = None
+
+# VALID: 0-255 | EFFECT: inner IP proto | PITFALL: 6=TCP
 IPSEC_INNER_PROTO = 6
 
 # ─── Geneve (UDP 6081, RFC 8926) ───
+
+# VALID: 0..2^24-1 | EFFECT: Geneve VNI | PITFALL: 24-bit
 GENEVE_VNI              = 100
+
+# VALID: 0x0000-0xFFFF | EFFECT: inner protocol | PITFALL: 0x6558=Ethernet, 0x0800=IPv4
 GENEVE_PROTO            = 0x6558
+
+# VALID: MAC address string | EFFECT: inner Ethernet src MAC
 GENEVE_INNER_SRC_MAC    = "00:11:22:33:44:55"
+
+# VALID: MAC address string | EFFECT: inner Ethernet dst MAC
 GENEVE_INNER_DST_MAC    = "66:77:88:99:aa:bb"
+
+# VALID: IPv4 string, CIDR, list/tuple | EFFECT: inner IP src(s)
 GENEVE_INNER_IP_SRC     = "10.0.0.1"
+
+# VALID: IPv4 string, CIDR, list/tuple, or None | EFFECT: inner IP dst(s)
 GENEVE_INNER_IP_DST     = None
+
+# VALID: list of int 0-255 | EFFECT: inner IP TTLs to try
 GENEVE_INNER_IP_TTLS    = [64]
+
+# VALID: 0-255 | EFFECT: inner IP proto (6=TCP)
 GENEVE_INNER_IP_PROTO   = 6
 
 # ─── FOU / GUE (UDP FOU_PORT, RFC 6951) ───
+
+# VALID: 1-65535 | EFFECT: UDP destination port | PITFALL: 5555 = common FOU; 6081 = GUE
 FOU_PORT        = 5555
+
+# VALID: "fou" | "gue" | EFFECT: encapsulation style | PITFALL: "gue" adds 4-byte GUE header
 FOU_ENCAP       = "fou"
+
+# VALID: IPv4 string, CIDR, list/tuple | EFFECT: inner IP src(s)
 FOU_INNER_SRC   = "10.0.0.1"
+
+# VALID: IPv4 string, CIDR, list/tuple, or None | EFFECT: inner IP dst(s)
 FOU_INNER_DST   = None
+
+# VALID: list of int 0-255 | EFFECT: inner IP TTLs to try
 FOU_INNER_TTLS  = [64]
+
+# VALID: 0-255 | EFFECT: inner IP proto | PITFALL: 6=TCP, 4=IP-in-IP
 FOU_INNER_PROTO = 6
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-#  4. INNER IP OPTIONS
+#  4. INNER IP OPTIONS  (for tunnel inner IP — COMPLETELY SEPARATE from outer)
 # ═══════════════════════════════════════════════════════════════════════════
 
 # VALID: list of option names | empty list [] or ["none"] = plain inner IP
+# EXAMPLE: [] -> no inner options (plain inner IP)
+#          ["lsrr"] -> inner IP carries LSRR option (uses INNER_LSRR_ROUTERS)
+#          ["lsrr", "rr"] -> inner IP carries both (concatenated)
+# PITFALL: option bytes capped at 40 bytes and 4-byte aligned; IHL auto-recomputed (5..15)
 INNER_OPTIONS = []
 
+# VALID: tuple/list IPv4 | EFFECT: inner LSRR (131) router list
+# EXAMPLE: ("10.0.0.1", "192.168.99.2")
+# PITFALL: for a proper LSRR route, the LAST entry should be the inner IP dst
 INNER_LSRR_ROUTERS     = ("10.0.0.1", "10.0.0.2")
+
+# VALID: tuple/list IPv4 | EFFECT: inner SSRR (137) router list
 INNER_SSRR_ROUTERS     = ("10.0.0.1", "10.0.0.2")
+
+# VALID: tuple of IPv4 strings, max 9 slots | EFFECT: inner RR (7) initial slots
 INNER_RR_ADDRESSES     = ("0.0.0.0","0.0.0.0","0.0.0.0","0.0.0.0","0.0.0.0",
                           "0.0.0.0","0.0.0.0","0.0.0.0","0.0.0.0")
+
+# VALID: tuple of IPv4 strings, max 4 slots | EFFECT: inner TS (68) flag=3 slots
 INNER_TS_IP_ADDRESSES  = ("192.168.1.1", "192.168.1.2")
+
+# VALID: single IPv4 string | EFFECT: inner TR (82) originator IP
 INNER_TR_ORIGINATOR_IP = "192.168.1.1"
+
+# VALID: IPv4-format string | EFFECT: inner EIP (145) address field
 INNER_EIP_EXTENDED_IP  = "0.0.0.0"
+
+# VALID: True/False | EFFECT: True = partial (2-byte) EIP, False = full (4-byte)
 INNER_EIP_PARTIAL      = False
+
+# VALID: tuple of IPv4 strings, max 9 | EFFECT: inner SDB (149) destinations
 INNER_SDB_ADDRESSES    = ("10.0.0.1", "10.0.0.2")
+
+# VALID: single IPv4 string | EFFECT: inner UMP (152) upstream neighbor
 INNER_UMP_UPSTREAM_IP  = "10.0.0.1"
+
+# VALID: tuple of IPv4 strings, max 7 | EFFECT: inner CIPSO (134) tag 5 gateway IPs
 INNER_CIPSO_GATEWAYS   = ("10.0.0.1", "10.0.0.2")
 
 
@@ -299,12 +521,25 @@ INNER_CIPSO_GATEWAYS   = ("10.0.0.1", "10.0.0.2")
 #  5. PROBE BEHAVIOUR
 # ═══════════════════════════════════════════════════════════════════════════
 
+# VALID: int>=1 or dict | EFFECT: probes per proto combo | PITFALL: re-randomizes sport/seq
 PROBES_PER_PROTOCOL = 1
+
+# VALID: None or int | EFFECT: hard cap per proto | PITFALL: None = unlimited
 MAX_TOTAL_PROBES_PER_PROTOCOL = None
+
+# VALID: True/False | EFFECT: realistic SYN options | PITFALL: False = 20-byte TCP
 AUTO_TCP_OPTIONS = True
+
+# VALID: float sec | EFFECT: sleep between probes | PITFALL: None
 DELAY            = 0.0
+
+# VALID: None or iface name | EFFECT: send/sniff interface | PITFALL: wrong -> no replies
 IFACE            = None
+
+# VALID: True/False | EFFECT: print only | PITFALL: None
 DRY_RUN          = False
+
+# VALID: True/False | EFFECT: show legend line | PITFALL: False = silent
 SHOW_HINTS       = True
 
 
@@ -312,16 +547,25 @@ SHOW_HINTS       = True
 #  6. SPEED / RELIABILITY
 # ═══════════════════════════════════════════════════════════════════════════
 
+# VALID: int>=1 | EFFECT: concurrent targets | PITFALL: too high = drops; 1 = sequential
 THREADS = 50
+
+# VALID: float sec | EFFECT: per-probe reply wait | PITFALL: <1.0 misses slow replies
 TIMEOUT = 1.0
+
+# VALID: float sec | EFFECT: raw TCP capture window | PITFALL: too high = slow
 WAIT_TIME = 1.5
+
+# VALID: float sec | EFFECT: early capture exit | PITFALL: <0.2 truncates replies
 QUIET_EXIT = 0.5
 
 # VALID: int>=0 (0=off) | EFFECT: skip target after N silent probes
 # EXAMPLE: 0 -> disabled (DEFAULT): never give up on timeouts; required for TTL matrix scans
-#          4 -> stop after 4 consecutive timeouts (NOT recommended with TTL matrices)
+#          4 -> stop after 4 consecutive timeouts (NOT recommended with TTL matrices;
+#               expected timeouts from malformed lengths/options will abort the matrix early)
 # PITFALL: with LENGTH_MODES like pad500_zero, routers silently drop malformed IP.len=0
-#          packets -> timeouts are EXPECTED. If >0 the matrix aborts early.
+#          packets -> timeouts are EXPECTED. If >0 the matrix aborts before
+#          outer TTL 2..10 or higher inner TTLs are sent.
 MAX_CONSECUTIVE_TIMEOUTS = 0
 
 
@@ -329,7 +573,10 @@ MAX_CONSECUTIVE_TIMEOUTS = 0
 #  7. CROSS-PRODUCT MULTI-HOP
 # ═══════════════════════════════════════════════════════════════════════════
 
+# VALID: True/False | EFFECT: True -> cross-product multi-hop paths | False -> each IP separate single-router
 CROSS_PRODUCT_MULTI_HOP = True
+
+# VALID: int>=1 or None | EFFECT: cap total cross-product paths | PITFALL: None = unlimited
 MAX_CROSS_PRODUCT_PATHS = 100000
 
 
@@ -337,8 +584,13 @@ MAX_CROSS_PRODUCT_PATHS = 100000
 #  8. CHECKPOINT / RESUME
 # ═══════════════════════════════════════════════════════════════════════════
 
+# VALID: True/False | EFFECT: load checkpoint and skip completed units | PITFALL: stale skips if wrong config
 RESUME_SCAN = True
+
+# VALID: int>=1 | EFFECT: save every N completed units | PITFALL: large N loses more on crash
 CHECKPOINT_EVERY = 10
+
+# VALID: True/False | EFFECT: delete checkpoint on clean finish | PITFALL: False accumulates stale files
 CHECKPOINT_DELETE_ON_FINISH = True
 
 
@@ -346,15 +598,38 @@ CHECKPOINT_DELETE_ON_FINISH = True
 #  9. OUTPUT DIRECTORY & FILE HANDLING
 # ═══════════════════════════════════════════════════════════════════════════
 
+# VALID: path string | EFFECT: base directory for all scan outputs | PITFALL: created if missing
 OUTPUT_DIR              = "scan_outputs"
+
+# VALID: "none" | "timestamp" | "target" | "type" | "type_timestamp"
+# EFFECT:
+#   none            -> OUTPUT_DIR/<files>
+#   timestamp       -> OUTPUT_DIR/<YYYYMMDD_HHMMSS>/<files>       (new folder per run)
+#   target          -> OUTPUT_DIR/<target_ip>/<files>              (per target IP)
+#   type            -> OUTPUT_DIR/html/, OUTPUT_DIR/json/, ...     (per type)
+#   type_timestamp  -> OUTPUT_DIR/html/<ts>/, OUTPUT_DIR/json/<ts>/...
 OUTPUT_ORGANIZE         = "timestamp"
+
+# VALID: "new" | "overwrite" | "append"
+# EFFECT:
+#   new       -> if file exists, adds _2, _3, ... suffix to avoid collision
+#   overwrite -> replaces file (fresh write)
+#   append    -> adds new records to existing file
+# PITFALL: HTML cannot append meaningfully -> "append" treated as "overwrite"
 OUTPUT_MODE_HTML        = "overwrite"
 OUTPUT_MODE_JSON        = "overwrite"
 OUTPUT_MODE_CSV         = "append"
+
+# VALID: filenames (no path) | EFFECT: base filenames inside resolved folder
 HTML_REPORT_FILENAME    = "scan_report.html"
 JSON_REPORT_FILENAME    = "scan_results.json"
 CSV_REPORT_FILENAME     = "scan_results.csv"
+
+# Checkpoint at FIXED path (not affected by OUTPUT_ORGANIZE) so --resume works
+# across runs even in timestamp mode.
 CHECKPOINT_PATH         = "scan_outputs/scan_checkpoint.json"
+
+# VALID: True/False | EFFECT: print extra sorted console list views
 PRINT_SORTED_LISTS      = True
 
 
@@ -2195,7 +2470,6 @@ def _scan_one_target(target_ip, opt_name, router_set, proto_list, ihls, lengths)
                                 is_timeout = True
                                 _rec("timeout")
                             elif isinstance(st, tuple) and st and st[0] == "ICMP":
-                                # ("ICMP", src, t, c[, qp, qpn])
                                 src = st[1]
                                 t = st[2]
                                 c = st[3]
