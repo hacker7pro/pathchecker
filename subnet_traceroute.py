@@ -8,8 +8,10 @@ subnet_traceroute.py - Multi-target / multi-protocol subnet traceroute
       Windows: run PowerShell / CMD "as Administrator" -> python subnet_traceroute.py
 * Raw sockets are required (root / Administrator) for everything except
   Windows + ICMP + USE_WINDOWS_ICMP_API=True (which uses the built-in ICMP API).
-* Multiple protocols are probed per target, ONE BY ONE (in PROTOCOLS order).
-  All IP protocol numbers 0-255 are supported (raw socket path).
+* Multiple protocols are probed per target. THREADS is a SINGLE global cap on
+  concurrent (target, protocol) probes - so small scans get protocol-level
+  parallelism, and large scans still stay bounded by THREADS.
+* All IP protocol numbers 0-255 are supported (raw socket path).
 * Results are saved automatically and the run RESUMES automatically.
   Press Ctrl+C any time; start again and it continues.
 """
@@ -43,7 +45,7 @@ TARGETS = [
     # "192.0.0.0/8",      # huge! use SAMPLE_SIZE below
 ]
 
-# Protocols probed per target, ONE BY ONE in this order.
+# Protocols probed per target.
 #   Names    : "icmp", "tcp", "udp", "gre", "esp", "ah", "sctp", "ospf", ...
 #   Numbers  : 1, 6, 17, 47, 50, 51, 132, ...
 #   Ranges   : "1-3", "50-52"
@@ -52,7 +54,6 @@ TARGETS = [
 #   Numbers 1 / 6 / 17 use the optimised probe paths
 #       (ICMP echo request, TCP SYN to TCP_PORT, UDP dgram to UDP_BASE_PORT+seq).
 #   Everything else uses a raw socket with a seq tag in the payload.
-# NOTE: per target, probes = len(PROTOCOLS) * PROBES_PER_HOP * (MAX_HOPS - START_TTL + 1).
 PROTOCOLS = [
     "icmp",
     "tcp",
@@ -63,7 +64,7 @@ PROTOCOLS = [
 TCP_PORT = 80                 # destination port when a protocol is 6 (TCP)
 UDP_BASE_PORT = 33434         # base destination port for protocol 17 (UDP)
 
-# Hop window - these are the ONLY hop settings.
+# Hop window - these are the ONLY hop settings. Applied to every protocol equally.
 START_TTL = 3
 MAX_HOPS = 7
 PROBES_PER_HOP = 2            # probes sent for every TTL (1-16), like classic traceroute
@@ -73,15 +74,15 @@ SAMPLE_SIZE = 0
 SAMPLE_SEED = 1               # same seed => same sample => resume works
 SKIP_NETWORK_AND_BROADCAST = True
 
-# Speed / reliability
-THREADS = 50                  # parallel targets
+# Speed / reliability  (all global - apply identically to every protocol)
+THREADS = 50                  # global cap on concurrent (target, protocol) probes
 TIMEOUT = 1.0                 # seconds to wait for each probe reply
-MAX_CONSECUTIVE_TIMEOUTS = 4  # give up on a target after N silent hops in a row (0 = off)
+MAX_CONSECUTIVE_TIMEOUTS = 4  # give up on a trace after N silent hops in a row (0 = off)
 
 # Output
 OUTPUT_ROOT = "traceroute_results"
 SAVE_EVERY = 25               # state.json refresh interval (results are flushed per record)
-SHOW_HOPS = True              # print every hop (ip + best RTT) on screen for each target
+SHOW_HOPS = True              # print every hop (ip + best RTT) on screen for each record
 DEBUG_RECEIVER = False        # True = print every ICMP packet the raw receiver gets
 USE_WINDOWS_ICMP_API = True   # Windows + ICMP protocol: use the built-in ICMP API (same engine as tracert.exe)
 AUTO_OPEN_REPORT = True       # open report.html in the browser when the run ends / is stopped
@@ -140,7 +141,6 @@ def parse_protocols(items):
 
     for raw in items:
         s = str(raw).strip().lower()
-        # range: "a-b"
         if "-" in s:
             left, right = s.split("-", 1)
             if left.strip().isdigit() and right.strip().isdigit():
@@ -1098,7 +1098,7 @@ def load_done(path):
             try:
                 r = json.loads(line)
             except json.JSONDecodeError:
-                continue            # half-written last line after a crash
+                continue
             done.add((r["target"], r.get("protocol", "")))
             counts[r["status"]] = counts.get(r["status"], 0) + 1
             if r.get("in_hop_range"):
@@ -1164,6 +1164,7 @@ def main():
     print("Targets    : %d unique, %d protocols -> %d records total"
           % (num_targets, len(protocols), total))
     print("Resume     : %d records already done" % len(done))
+    print("Concurrency: THREADS=%d (global cap on concurrent (target,protocol) probes)" % THREADS)
     if num_targets > 100000 and not SAMPLE_SIZE:
         print("WARNING: very large scan - consider SAMPLE_SIZE.")
 
@@ -1214,54 +1215,54 @@ def main():
             json.dump(st, f, indent=2)
         os.replace(tmp, state_path)
 
-    def work_target(dst):
+    def work_record(dst, pname, pnum):
+        """One (target, protocol) pair -> one record. Called from the shared pool."""
         nonlocal finished
-        for pname, pnum in protocols:
-            if (dst, pname) in done:
-                continue
-            if stop_event.is_set():
-                return
-            prober = probers[pname]
-            r = trace_target(prober, dst, stop_event)
-            if r is None:
-                return
-            with out_lock:
-                fout.write(json.dumps(r) + "\n")
-                fout.flush()
-                os.fsync(fout.fileno())
-                finished += 1
-                counts[r["status"]] = counts.get(r["status"], 0) + 1
-                if r["in_hop_range"]:
-                    counts["MATCH"] += 1
-                tag = r["status"]
-                if r["in_hop_range"]:
-                    tag += " *MATCH*"
-                hop = r["hops_to_target"] if r["hops_to_target"] else "-"
-                print("[%d/%d] %-15s %-8s hops=%-3s %s" % (
-                    finished, total, r["target"], r["protocol"], hop, tag))
-                if SHOW_HOPS:
-                    for hop_line in fmt_hops(r):
-                        print(hop_line)
-                if not warned[0] and finished - initial_finished >= 30 and total_answered() == 0:
-                    warned[0] = True
-                    print("WARNING: 30+ records done and NO probe got any reply. "
-                          "If Wireshark shows replies, the OS is not delivering them to Python "
-                          "(Windows firewall / adapter) - see notes.")
-                if finished % SAVE_EVERY == 0:
-                    save_state()
+        if stop_event.is_set():
+            return
+        prober = probers[pname]
+        r = trace_target(prober, dst, stop_event)
+        if r is None:
+            return
+        with out_lock:
+            fout.write(json.dumps(r) + "\n")
+            fout.flush()
+            os.fsync(fout.fileno())
+            finished += 1
+            counts[r["status"]] = counts.get(r["status"], 0) + 1
+            if r["in_hop_range"]:
+                counts["MATCH"] += 1
+            tag = r["status"]
+            if r["in_hop_range"]:
+                tag += " *MATCH*"
+            hop = r["hops_to_target"] if r["hops_to_target"] else "-"
+            print("[%d/%d] %-15s %-8s hops=%-3s %s" % (
+                finished, total, r["target"], r["protocol"], hop, tag))
+            if SHOW_HOPS:
+                for hop_line in fmt_hops(r):
+                    print(hop_line)
+            if not warned[0] and finished - initial_finished >= 30 and total_answered() == 0:
+                warned[0] = True
+                print("WARNING: 30+ records done and NO probe got any reply. "
+                      "If Wireshark shows replies, the OS is not delivering them to Python "
+                      "(Windows firewall / adapter) - see notes.")
+            if finished % SAVE_EVERY == 0:
+                save_state()
 
+    # ---- Submit one task per (target, protocol) pair; THREADS caps total in-flight ----
     pending = set()
     submitted = set()
+
     try:
         with ThreadPoolExecutor(max_workers=THREADS) as ex:
             for dst in iter_targets(plan):
-                if dst in submitted:
-                    continue
-                # Skip target entirely only if ALL protocols are already done
-                if all((dst, pname) in done for pname, _ in protocols):
-                    continue
-                submitted.add(dst)
-                pending.add(ex.submit(work_target, dst))
+                for pname, pnum in protocols:
+                    pair = (dst, pname)
+                    if pair in done or pair in submitted:
+                        continue
+                    submitted.add(pair)
+                    pending.add(ex.submit(work_record, dst, pname, pnum))
+                # Back-pressure: keep at most 2*THREADS tasks queued
                 while len(pending) >= THREADS * 2:
                     d, pending = wait(pending, return_when=FIRST_COMPLETED)
             wait(pending)
