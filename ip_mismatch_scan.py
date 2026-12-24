@@ -16,9 +16,10 @@ Features:
   * Inner IP addresses support: single IP | CIDR | list | tuple
   * Inner TTLs are ARRAYS per tunnel family (iterated independently)
   * TTL_MATRIX_MODE controls how outer TTL_LIST × inner *_INNER_TTLS combine
+  * THREADS accepts int (global pool) OR dict (per-protocol pool)
   * Separate INNER_OPTIONS section
   * ICMP Quoted Proto: identifies which outer IP proto triggered each ICMP
-  * Startup preview + optional full dump
+  * Startup preview: TTL matrix + threads matrix + optional full dump
   * HTML "TTL Matrix" tab + "Destination Reachability" tab
   * _sr1_tunnel(): captures router ICMP 3/11/12 replies
   * TTL_LIST accepts: [1,2,3,4] | "1,2,3,4" | "1-10,32,64,128,255" | 64
@@ -125,6 +126,9 @@ PRINT_TTL_MATRIX = True
 # PITFALL: a 20×20 matrix = 400 lines
 PRINT_TTL_MATRIX_FULL = False
 
+# VALID: True/False | EFFECT: print threads matrix at startup (per proto threads + matrix size)
+PRINT_THREADS_MATRIX = True
+
 
 # ═══════════════════════════════════════════════════════════════════════════
 #  2. OUTER IPv4 OPTIONS  (apply to OUTER IP header of every probe)
@@ -216,6 +220,7 @@ IPINIP_INNER_TTLS    = [64]
 IPINIP_INNER_PROTO   = 6
 
 # ─── MPLS-in-IP (IP proto 137, RFC 4023) ───
+# Wire format:  IP(proto=137) / [MPLS label stack] / IP(inner)
 
 # VALID: IPv4 string, CIDR, list/tuple | EFFECT: inner IP src(s)
 MPLS_INNER_SRC       = "10.0.0.1"
@@ -239,11 +244,8 @@ MPLS_INNER_TTLS      = [64]
 MPLS_INNER_PROTO     = 4
 
 # ─── MPLS-over-GRE (IP proto 47, GRE proto type 0x8847) ───
-#
 # Wire format:  IP(proto=47) / GRE(proto_type=0x8847) / [MPLS label stack] / IP(inner)
-#
-# GRE Protocol Type 0x8847 = MPLS unicast
-# GRE Protocol Type 0x8848 = MPLS multicast
+# GRE Protocol Type 0x8847 = MPLS unicast; 0x8848 = MPLS multicast
 
 # VALID: IPv4 string, CIDR, list/tuple | EFFECT: inner IP src(s)
 MPLS_GRE_INNER_SRC     = "10.0.0.1"
@@ -273,10 +275,7 @@ MPLS_GRE_TC            = 0
 MPLS_GRE_LABEL_TTL     = 64
 
 # ─── MPLS-over-UDP (IP proto 17, UDP dst port 6635, RFC 7510) ───
-#
 # Wire format:  IP(proto=17) / UDP(dport=6635) / [MPLS label stack] / IP(inner)
-#
-# RFC 7510 default UDP dst port: 6635 (MPLS-in-UDP well-known)
 
 # VALID: 1-65535 | EFFECT: UDP destination port | PITFALL: 6635 = RFC 7510 default
 MPLS_UDP_PORT          = 6635
@@ -304,16 +303,16 @@ MPLS_UDP_LABEL_TTL     = 64
 
 # ─── EtherIP (proto 97, RFC 3378) ───
 
-# VALID: MAC address string | EFFECT: inner Ethernet src MAC | PITFALL: must be valid 6-byte MAC
+# VALID: MAC address string | EFFECT: inner Ethernet src MAC
 ETHERIP_INNER_SRC_MAC   = "00:11:22:33:44:55"
 
-# VALID: MAC address string | EFFECT: inner Ethernet dst MAC | PITFALL: must be valid 6-byte MAC
+# VALID: MAC address string | EFFECT: inner Ethernet dst MAC
 ETHERIP_INNER_DST_MAC   = "66:77:88:99:aa:bb"
 
-# VALID: 0x0000-0xFFFF | EFFECT: inner EtherType | PITFALL: 0x0800=IPv4, 0x86DD=IPv6
+# VALID: 0x0000-0xFFFF | EFFECT: inner EtherType | PITFALL: 0x0800=IPv4
 ETHERIP_INNER_ETHERTYPE = 0x0800
 
-# VALID: IPv4 string, CIDR, list/tuple | EFFECT: inner IP src(s) inside Ethernet frame
+# VALID: IPv4 string, CIDR, list/tuple | EFFECT: inner IP src(s)
 ETHERIP_INNER_IP_SRC    = "10.0.0.1"
 
 # VALID: IPv4 string, CIDR, list/tuple, or None | EFFECT: inner IP dst(s)
@@ -347,7 +346,7 @@ GRE_INNER_PROTO = 6
 
 # ─── VXLAN (UDP 4789, RFC 7348) ───
 
-# VALID: 0..2^24-1 | EFFECT: VXLAN Network Identifier | PITFALL: 24-bit; higher values masked
+# VALID: 0..2^24-1 | EFFECT: VXLAN Network Identifier | PITFALL: 24-bit
 VXLAN_VNI              = 100
 
 # VALID: MAC address string | EFFECT: inner Ethernet src MAC
@@ -410,24 +409,24 @@ L2TP_INNER_PROTO = 6
 
 # ─── IPsec ESP (proto 50) / AH (proto 51) — no visible inner IP ───
 
-# VALID: 32-bit int | EFFECT: Security Parameters Index | PITFALL: 0 = invalid
+# VALID: 32-bit int | EFFECT: Security Parameters Index
 IPSEC_SPI         = 0x00001001
 
-# VALID: 32-bit int | EFFECT: Sequence number | PITFALL: anti-replay usually rejects 0
+# VALID: 32-bit int | EFFECT: Sequence number
 IPSEC_SEQ         = 1
 
-# VALID: IPv4 string | EFFECT: inner IP src (for payloads that use IP inner)
+# VALID: IPv4 string | EFFECT: inner IP src
 IPSEC_INNER_SRC   = "10.0.0.1"
 
-# VALID: IPv4 string or None | EFFECT: inner IP dst | PITFALL: None -> use target_ip
+# VALID: IPv4 string or None | EFFECT: inner IP dst
 IPSEC_INNER_DST   = None
 
-# VALID: 0-255 | EFFECT: inner IP proto | PITFALL: 6=TCP
+# VALID: 0-255 | EFFECT: inner IP proto
 IPSEC_INNER_PROTO = 6
 
 # ─── Geneve (UDP 6081, RFC 8926) ───
 
-# VALID: 0..2^24-1 | EFFECT: Geneve VNI | PITFALL: 24-bit
+# VALID: 0..2^24-1 | EFFECT: Geneve VNI
 GENEVE_VNI              = 100
 
 # VALID: 0x0000-0xFFFF | EFFECT: inner protocol | PITFALL: 0x6558=Ethernet, 0x0800=IPv4
@@ -448,15 +447,15 @@ GENEVE_INNER_IP_DST     = None
 # VALID: list of int 0-255 | EFFECT: inner IP TTLs to try
 GENEVE_INNER_IP_TTLS    = [64]
 
-# VALID: 0-255 | EFFECT: inner IP proto (6=TCP)
+# VALID: 0-255 | EFFECT: inner IP proto
 GENEVE_INNER_IP_PROTO   = 6
 
 # ─── FOU / GUE (UDP FOU_PORT, RFC 6951) ───
 
-# VALID: 1-65535 | EFFECT: UDP destination port | PITFALL: 5555 = common FOU; 6081 = GUE
+# VALID: 1-65535 | EFFECT: UDP destination port
 FOU_PORT        = 5555
 
-# VALID: "fou" | "gue" | EFFECT: encapsulation style | PITFALL: "gue" adds 4-byte GUE header
+# VALID: "fou" | "gue" | EFFECT: encapsulation style
 FOU_ENCAP       = "fou"
 
 # VALID: IPv4 string, CIDR, list/tuple | EFFECT: inner IP src(s)
@@ -468,7 +467,7 @@ FOU_INNER_DST   = None
 # VALID: list of int 0-255 | EFFECT: inner IP TTLs to try
 FOU_INNER_TTLS  = [64]
 
-# VALID: 0-255 | EFFECT: inner IP proto | PITFALL: 6=TCP, 4=IP-in-IP
+# VALID: 0-255 | EFFECT: inner IP proto
 FOU_INNER_PROTO = 6
 
 
@@ -504,7 +503,7 @@ INNER_TR_ORIGINATOR_IP = "192.168.1.1"
 # VALID: IPv4-format string | EFFECT: inner EIP (145) address field
 INNER_EIP_EXTENDED_IP  = "0.0.0.0"
 
-# VALID: True/False | EFFECT: True = partial (2-byte) EIP, False = full (4-byte)
+# VALID: True/False | EFFECT: True = partial (2-byte) EIP
 INNER_EIP_PARTIAL      = False
 
 # VALID: tuple of IPv4 strings, max 9 | EFFECT: inner SDB (149) destinations
@@ -521,25 +520,25 @@ INNER_CIPSO_GATEWAYS   = ("10.0.0.1", "10.0.0.2")
 #  5. PROBE BEHAVIOUR
 # ═══════════════════════════════════════════════════════════════════════════
 
-# VALID: int>=1 or dict | EFFECT: probes per proto combo | PITFALL: re-randomizes sport/seq
+# VALID: int>=1 or dict | EFFECT: probes per proto combo
 PROBES_PER_PROTOCOL = 1
 
-# VALID: None or int | EFFECT: hard cap per proto | PITFALL: None = unlimited
+# VALID: None or int | EFFECT: hard cap per proto
 MAX_TOTAL_PROBES_PER_PROTOCOL = None
 
-# VALID: True/False | EFFECT: realistic SYN options | PITFALL: False = 20-byte TCP
+# VALID: True/False | EFFECT: realistic SYN options
 AUTO_TCP_OPTIONS = True
 
-# VALID: float sec | EFFECT: sleep between probes | PITFALL: None
+# VALID: float sec | EFFECT: sleep between probes
 DELAY            = 0.0
 
-# VALID: None or iface name | EFFECT: send/sniff interface | PITFALL: wrong -> no replies
+# VALID: None or iface name | EFFECT: send/sniff interface
 IFACE            = None
 
-# VALID: True/False | EFFECT: print only | PITFALL: None
+# VALID: True/False | EFFECT: print only
 DRY_RUN          = False
 
-# VALID: True/False | EFFECT: show legend line | PITFALL: False = silent
+# VALID: True/False | EFFECT: show legend line
 SHOW_HINTS       = True
 
 
@@ -547,25 +546,39 @@ SHOW_HINTS       = True
 #  6. SPEED / RELIABILITY
 # ═══════════════════════════════════════════════════════════════════════════
 
-# VALID: int>=1 | EFFECT: concurrent targets | PITFALL: too high = drops; 1 = sequential
+# VALID: int>=1 or dict
+# EXAMPLE:
+#   50                                                 (global pool: 50 workers)
+#   {"default": 20}                                    (per-proto: 20 for all)
+#   {"default": 20, "ipinip": 10, "mpls": 15}          (per-proto override by alias)
+#   {"default": 10, 6: 30, 137: 5, "mpls_gre": 5}      (mix alias + proto numbers)
+# EFFECT:
+#   int  -> single global ThreadPoolExecutor(max_workers=N)
+#           one worker unit per (target, option, router_set)
+#   dict -> one ThreadPoolExecutor per protocol, each with its own worker count
+#           one worker unit per (target, option, router_set, proto)
+#           lookup order: exact proto # → alias name → "default"
+# PITFALL: with dict, TOTAL concurrent workers = sum of all per-proto counts.
+#          Example: {"ipinip": 50, "mpls": 50, "gre": 50} = 150 concurrent probes.
+#          Keep per-proto counts moderate to avoid NIC / pcap buffer drops.
+# PITFALL: switching between int and dict changes the checkpoint unit key
+#          (dict mode appends '|p<proto>') — old checkpoints won't resume cleanly.
 THREADS = 50
 
-# VALID: float sec | EFFECT: per-probe reply wait | PITFALL: <1.0 misses slow replies
+# VALID: float sec | EFFECT: per-probe reply wait
 TIMEOUT = 1.0
 
-# VALID: float sec | EFFECT: raw TCP capture window | PITFALL: too high = slow
+# VALID: float sec | EFFECT: raw TCP capture window
 WAIT_TIME = 1.5
 
-# VALID: float sec | EFFECT: early capture exit | PITFALL: <0.2 truncates replies
+# VALID: float sec | EFFECT: early capture exit
 QUIET_EXIT = 0.5
 
 # VALID: int>=0 (0=off) | EFFECT: skip target after N silent probes
 # EXAMPLE: 0 -> disabled (DEFAULT): never give up on timeouts; required for TTL matrix scans
-#          4 -> stop after 4 consecutive timeouts (NOT recommended with TTL matrices;
-#               expected timeouts from malformed lengths/options will abort the matrix early)
+#          4 -> stop after 4 consecutive timeouts (NOT recommended with TTL matrices)
 # PITFALL: with LENGTH_MODES like pad500_zero, routers silently drop malformed IP.len=0
-#          packets -> timeouts are EXPECTED. If >0 the matrix aborts before
-#          outer TTL 2..10 or higher inner TTLs are sent.
+#          packets -> timeouts are EXPECTED. If >0 the matrix aborts early.
 MAX_CONSECUTIVE_TIMEOUTS = 0
 
 
@@ -573,10 +586,10 @@ MAX_CONSECUTIVE_TIMEOUTS = 0
 #  7. CROSS-PRODUCT MULTI-HOP
 # ═══════════════════════════════════════════════════════════════════════════
 
-# VALID: True/False | EFFECT: True -> cross-product multi-hop paths | False -> each IP separate single-router
+# VALID: True/False | EFFECT: cross-product multi-hop paths
 CROSS_PRODUCT_MULTI_HOP = True
 
-# VALID: int>=1 or None | EFFECT: cap total cross-product paths | PITFALL: None = unlimited
+# VALID: int>=1 or None | EFFECT: cap total cross-product paths
 MAX_CROSS_PRODUCT_PATHS = 100000
 
 
@@ -584,13 +597,13 @@ MAX_CROSS_PRODUCT_PATHS = 100000
 #  8. CHECKPOINT / RESUME
 # ═══════════════════════════════════════════════════════════════════════════
 
-# VALID: True/False | EFFECT: load checkpoint and skip completed units | PITFALL: stale skips if wrong config
+# VALID: True/False | EFFECT: load checkpoint and skip completed units
 RESUME_SCAN = True
 
-# VALID: int>=1 | EFFECT: save every N completed units | PITFALL: large N loses more on crash
+# VALID: int>=1 | EFFECT: save every N completed units
 CHECKPOINT_EVERY = 10
 
-# VALID: True/False | EFFECT: delete checkpoint on clean finish | PITFALL: False accumulates stale files
+# VALID: True/False | EFFECT: delete checkpoint on clean finish
 CHECKPOINT_DELETE_ON_FINISH = True
 
 
@@ -598,35 +611,23 @@ CHECKPOINT_DELETE_ON_FINISH = True
 #  9. OUTPUT DIRECTORY & FILE HANDLING
 # ═══════════════════════════════════════════════════════════════════════════
 
-# VALID: path string | EFFECT: base directory for all scan outputs | PITFALL: created if missing
+# VALID: path string | EFFECT: base directory for all scan outputs
 OUTPUT_DIR              = "scan_outputs"
 
 # VALID: "none" | "timestamp" | "target" | "type" | "type_timestamp"
-# EFFECT:
-#   none            -> OUTPUT_DIR/<files>
-#   timestamp       -> OUTPUT_DIR/<YYYYMMDD_HHMMSS>/<files>       (new folder per run)
-#   target          -> OUTPUT_DIR/<target_ip>/<files>              (per target IP)
-#   type            -> OUTPUT_DIR/html/, OUTPUT_DIR/json/, ...     (per type)
-#   type_timestamp  -> OUTPUT_DIR/html/<ts>/, OUTPUT_DIR/json/<ts>/...
 OUTPUT_ORGANIZE         = "timestamp"
 
 # VALID: "new" | "overwrite" | "append"
-# EFFECT:
-#   new       -> if file exists, adds _2, _3, ... suffix to avoid collision
-#   overwrite -> replaces file (fresh write)
-#   append    -> adds new records to existing file
-# PITFALL: HTML cannot append meaningfully -> "append" treated as "overwrite"
 OUTPUT_MODE_HTML        = "overwrite"
 OUTPUT_MODE_JSON        = "overwrite"
 OUTPUT_MODE_CSV         = "append"
 
-# VALID: filenames (no path) | EFFECT: base filenames inside resolved folder
+# VALID: filenames (no path)
 HTML_REPORT_FILENAME    = "scan_report.html"
 JSON_REPORT_FILENAME    = "scan_results.json"
 CSV_REPORT_FILENAME     = "scan_results.csv"
 
-# Checkpoint at FIXED path (not affected by OUTPUT_ORGANIZE) so --resume works
-# across runs even in timestamp mode.
+# Checkpoint at FIXED path
 CHECKPOINT_PATH         = "scan_outputs/scan_checkpoint.json"
 
 # VALID: True/False | EFFECT: print extra sorted console list views
@@ -691,6 +692,71 @@ RESULTS_LOG = []
 _PAYLOAD_TLS = threading.local()
 _PAYLOAD_DEPTH_MAX = 4
 _INNER_CTX_TLS = threading.local()
+
+# Normalized THREADS config (int or {int_proto: count, "default": count})
+_THREADS_CFG = None
+
+
+def _norm_threads_config(v):
+    """Normalize THREADS to either int or dict {int_proto: count, 'default': count}."""
+    if isinstance(v, int):
+        return max(1, int(v))
+    if isinstance(v, dict):
+        out = {}
+        for k, cnt in v.items():
+            try:
+                cnt = max(1, int(cnt))
+            except (ValueError, TypeError):
+                continue
+            ks = str(k).strip().lower()
+            if ks == "default":
+                out["default"] = cnt
+            elif ks in _PROTOCOL_ALIASES:
+                out[_PROTOCOL_ALIASES[ks]] = cnt
+            else:
+                try:
+                    out[int(ks)] = cnt
+                except (ValueError, TypeError):
+                    print(f"[!] THREADS: bad key '{k}' -> skipping")
+        if not out:
+            return max(1, int(v.get("default", 50)) if isinstance(v.get("default"), int) else 50)
+        return out
+    try:
+        return max(1, int(v))
+    except (ValueError, TypeError):
+        return 50
+
+
+def _get_threads_config():
+    global _THREADS_CFG
+    if _THREADS_CFG is None:
+        _THREADS_CFG = _norm_threads_config(THREADS)
+    return _THREADS_CFG
+
+
+def _is_per_proto_threads():
+    return isinstance(_get_threads_config(), dict)
+
+
+def _get_threads_for_proto(proto):
+    cfg = _get_threads_config()
+    if isinstance(cfg, int):
+        return cfg
+    if proto in cfg:
+        return cfg[proto]
+    if "default" in cfg:
+        return cfg["default"]
+    return 50
+
+
+def _total_concurrent_workers(protocols):
+    cfg = _get_threads_config()
+    if isinstance(cfg, int):
+        return cfg
+    total = 0
+    for p in protocols:
+        total += _get_threads_for_proto(p)
+    return total
 
 
 def _payload_depth():
@@ -794,8 +860,16 @@ def _snapshot_results_log():
 _CHECKPOINT_LOCK = threading.Lock()
 
 
-def _unit_key(target_ip, opt_name, router_set):
-    return f"{target_ip}|{opt_name}|{','.join(router_set)}"
+def _unit_key(target_ip, opt_name, router_set, proto=None):
+    """
+    Unique worker-unit key.
+      proto=None -> legacy format (used when THREADS is a single int)
+      proto=int  -> per-proto format '|p<proto>' (used when THREADS is a dict)
+    """
+    base = f"{target_ip}|{opt_name}|{','.join(router_set)}"
+    if proto is not None:
+        return f"{base}|p{proto}"
+    return base
 
 
 def load_checkpoint(path):
@@ -1738,6 +1812,49 @@ def _print_ttl_matrix_preview(protocols, show_all=False):
                 print(f"          [{', '.join(parts)}]")
 
 
+def _print_threads_matrix(protocols):
+    """Show threads allocation + matrix size per protocol."""
+    if not PRINT_THREADS_MATRIX:
+        return
+    cfg = _get_threads_config()
+    if isinstance(cfg, int):
+        print(f"[*] threads: global={cfg} (single ThreadPoolExecutor)")
+        return
+
+    print(f"[*] threads: per-protocol (dict mode)")
+    print(f"    {'proto':<20} {'threads':>7} {'matrix':>8} {'probes':>8} {'extra':<20}")
+    print(f"    {'-'*20} {'-'*7} {'-'*8} {'-'*8} {'-'*20}")
+
+    total_conc = 0
+    total_probes = 0
+    n_ihl = len(IHL_MODES) if isinstance(IHL_MODES, list) else 1
+    n_len = len(LENGTH_MODES) if isinstance(LENGTH_MODES, list) else 1
+
+    for proto in protocols:
+        n_threads = _get_threads_for_proto(proto)
+        total_conc += n_threads
+
+        is_tunnel = proto in _TUNNEL_PROTOS_WITH_INNER
+        if is_tunnel:
+            inner_variants = _expand_inner_variants(proto)
+            matrix = _build_probe_matrix(TTL_LIST, inner_variants, True, TTL_MATRIX_MODE)
+            n_pairs = len(matrix)
+            extra = f"inner={len(inner_variants)}"
+        else:
+            n_pairs = len(TTL_LIST) if TTL_LIST else 1
+            extra = ""
+
+        probes = n_pairs * n_ihl * n_len
+        total_probes += probes
+
+        proto_name = _PROTO_FRIENDLY.get(proto, str(proto))
+        print(f"    p{proto:<19} {n_threads:>7} {n_pairs:>8} {probes:>8} {extra:<20}")
+
+    print(f"    {'-'*20} {'-'*7} {'-'*8} {'-'*8} {'-'*20}")
+    print(f"    {'TOTAL':<20} {total_conc:>7} {'':>8} {total_probes:>8}")
+    print(f"    -> sum of all per-proto workers = {total_conc} concurrent")
+
+
 # ═══════════════════ OUTER IP OPTIONS ═══════════════════
 
 _STATIC_OPTIONS = {
@@ -1951,11 +2068,7 @@ def _icmp_matches_us(pkt, our_sport):
 
 
 def _extract_icmp_quoted_proto(pkt):
-    """
-    Extract the IP protocol number from the quoted IP header carried inside
-    an ICMP error payload (ICMP type 3/11/12).  Returns (proto_num, name)
-    or (None, "") if not extractable.
-    """
+    """Extract (proto_num, proto_name) from the quoted IP inside ICMP 3/11/12."""
     try:
         icmp = pkt[ICMP]
         if icmp.type not in (3, 11, 12):
@@ -2093,7 +2206,7 @@ def send_raw(payload, state, target_ip, ip_kw=None, payload_pad=0, length_fn=Non
     segments = {}
     last_rx = 0.0
     rst = fin = icmp = False
-    icmp_list = []   # (src, type, code, quoted_proto, quoted_proto_name)
+    icmp_list = []
 
     def contig(start):
         cur = start
@@ -3336,7 +3449,7 @@ def main():
     print(f"[*] opts={OPTIONS}  ihl={IHL_MODES}  len={LENGTH_MODES}")
     print(f"[*] router_mode={ROUTER_MODE}  "
           f"cross_product_multi_hop={CROSS_PRODUCT_MULTI_HOP}")
-    print(f"[*] threads={THREADS}  timeout={TIMEOUT}s  "
+    print(f"[*] timeout={TIMEOUT}s  "
           f"max_consecutive_timeouts={MAX_CONSECUTIVE_TIMEOUTS}")
     print(f"[*] ttl_matrix_mode={TTL_MATRIX_MODE}")
     print(f"[*] output organize={OUTPUT_ORGANIZE}  dir={OUTPUT_DIR}")
@@ -3365,6 +3478,8 @@ def main():
     ihls = [int(m) if isinstance(m, str) and m.isdigit() else m for m in IHL_MODES]
     lengths = expand_length_modes(_norm_lengths(LENGTH_MODES))
 
+    # Print threads matrix + TTL matrix previews (before any scanning)
+    _print_threads_matrix(protocols)
     _print_ttl_matrix_preview(protocols, show_all=PRINT_TTL_MATRIX_FULL)
 
     lsrr_sets = expand_router_sets(LSRR_ROUTERS, ROUTER_MODE, MAX_ROUTER_HOSTS,
@@ -3416,22 +3531,58 @@ def main():
         print(f"[*] --fresh / RESUME_SCAN=False: ignoring existing checkpoint "
               f"at {ckpt_path}")
 
-    if completed_units:
-        before = len(targets)
-        targets = [(t, o, rs) for (t, o, rs) in targets
-                   if _unit_key(t, o, rs) not in completed_units]
-        skipped = before - len(targets)
-        if skipped:
-            print(f"[*] skipping {skipped} already-completed worker units (resume)")
-
-    print(f"[*] total worker units: {len(targets)}  "
-          f"workers: {min(THREADS, len(targets))}")
-    if len(targets) > 1:
-        sample = []
-        for tgt, opt, rs in targets[:5]:
-            sample.append(f"{tgt}|{opt}" + (f"|{','.join(rs)}" if rs else ""))
-        print(f"    sample: {', '.join(sample)}"
-              f"{'...' if len(targets) > 5 else ''}")
+    # ---- Build task list ----
+    per_proto = _is_per_proto_threads()
+    if per_proto:
+        # One task per (target, opt, router_set, proto)
+        tasks = []
+        total_units_planned = len(targets) * len(protocols)
+        skipped_units = 0
+        for target_ip, opt_name, rs in targets:
+            for proto in protocols:
+                key = _unit_key(target_ip, opt_name, rs, proto=proto)
+                if key in completed_units:
+                    skipped_units += 1
+                    continue
+                tasks.append((target_ip, opt_name, rs, proto))
+        total_worker_units = total_units_planned
+        total_concurrent = _total_concurrent_workers(protocols)
+        print(f"[*] threads: PER-PROTOCOL mode  "
+              f"(total concurrent workers = {total_concurrent})")
+        print(f"[*] total worker units: {total_worker_units}  "
+              f"(targets={len(targets)} × protos={len(protocols)})")
+        if skipped_units:
+            print(f"[*] skipping {skipped_units} already-completed worker units (resume)")
+        if tasks:
+            sample = []
+            for tgt, opt, rs, p in tasks[:5]:
+                base = f"{tgt}|{opt}" + (f"|{','.join(rs)}" if rs else "")
+                sample.append(f"{base}|p{p}")
+            print(f"    sample: {', '.join(sample)}"
+                  f"{'...' if len(tasks) > 5 else ''}")
+    else:
+        # Legacy: one task per (target, opt, router_set)
+        filtered = []
+        for target_ip, opt_name, rs in targets:
+            key = _unit_key(target_ip, opt_name, rs)
+            if key in completed_units:
+                continue
+            filtered.append((target_ip, opt_name, rs))
+        skipped_units = len(targets) - len(filtered)
+        tasks = [(t, o, rs, None) for (t, o, rs) in filtered]
+        total_worker_units = len(targets)
+        gthreads = _get_threads_config()
+        print(f"[*] threads: GLOBAL mode = {gthreads} (single ThreadPoolExecutor)")
+        print(f"[*] total worker units: {len(tasks)}  "
+              f"workers: {min(gthreads, max(1, len(tasks)))}")
+        if skipped_units:
+            print(f"[*] skipping {skipped_units} already-completed worker units (resume)")
+        if tasks:
+            sample = []
+            for tgt, opt, rs, _ in tasks[:5]:
+                sample.append(f"{tgt}|{opt}" + (f"|{','.join(rs)}" if rs else ""))
+            print(f"    sample: {', '.join(sample)}"
+                  f"{'...' if len(tasks) > 5 else ''}")
     print(flush=True)
 
     all_results = []
@@ -3441,32 +3592,71 @@ def main():
             save_checkpoint(ckpt_path, completed_units,
                              prior_all_results + all_results)
 
+    def _record_result(unit_key, res):
+        all_results.append(res)
+        completed_units.add(unit_key)
+        _checkpoint_tick()
+
     try:
-        if THREADS <= 1 or len(targets) <= 1:
-            for target_ip, opt_name, rs in targets:
+        if per_proto:
+            # One executor per protocol
+            proto_groups = {p: [] for p in protocols}
+            for target_ip, opt_name, rs, proto in tasks:
+                proto_groups[proto].append((target_ip, opt_name, rs))
+
+            executors = {}
+            futures = []  # (future, unit_key, proto)
+            for proto, grp in proto_groups.items():
+                if not grp:
+                    continue
+                n_threads = _get_threads_for_proto(proto)
+                ex = ThreadPoolExecutor(max_workers=n_threads)
+                executors[proto] = ex
+                for target_ip, opt_name, rs in grp:
+                    uk = _unit_key(target_ip, opt_name, rs, proto=proto)
+                    fut = ex.submit(_scan_one_target, target_ip, opt_name, rs,
+                                    [proto], ihls, lengths)
+                    futures.append((fut, uk, proto, target_ip, opt_name, rs))
+
+            print(f"[*] launched {len(futures)} per-proto worker tasks "
+                  f"across {len(executors)} pools", flush=True)
+
+            for fut, uk, proto, target_ip, opt_name, rs in futures:
                 try:
-                    r = _scan_one_target(target_ip, opt_name, rs,
-                                         protocols, ihls, lengths)
-                    all_results.append(r)
-                    completed_units.add(_unit_key(target_ip, opt_name, rs))
-                    _checkpoint_tick()
+                    r = fut.result()
+                    _record_result(uk, r)
                 except Exception as exc:
-                    _out(f"[-] target {target_ip} {opt_name} {rs}: {exc}")
+                    _out(f"[-] worker error (proto={proto} tgt={target_ip} "
+                         f"opt={opt_name} rs={rs}): {exc}")
+
+            for ex in executors.values():
+                ex.shutdown(wait=True)
+
         else:
-            with ThreadPoolExecutor(max_workers=THREADS) as ex:
-                future_map = {
-                    ex.submit(_scan_one_target, target_ip, opt_name, rs,
-                              protocols, ihls, lengths): (target_ip, opt_name, rs)
-                    for target_ip, opt_name, rs in targets
-                }
-                for fut in as_completed(future_map):
-                    target_ip, opt_name, rs = future_map[fut]
+            gthreads = _get_threads_config()
+            if gthreads <= 1 or len(tasks) <= 1:
+                for target_ip, opt_name, rs, _ in tasks:
                     try:
-                        all_results.append(fut.result())
-                        completed_units.add(_unit_key(target_ip, opt_name, rs))
-                        _checkpoint_tick()
+                        r = _scan_one_target(target_ip, opt_name, rs,
+                                             protocols, ihls, lengths)
+                        _record_result(_unit_key(target_ip, opt_name, rs), r)
                     except Exception as exc:
-                        _out(f"[-] worker error: {exc}")
+                        _out(f"[-] target {target_ip} {opt_name} {rs}: {exc}")
+            else:
+                with ThreadPoolExecutor(max_workers=gthreads) as ex:
+                    future_map = {}
+                    for target_ip, opt_name, rs, _ in tasks:
+                        uk = _unit_key(target_ip, opt_name, rs)
+                        fut = ex.submit(_scan_one_target, target_ip, opt_name, rs,
+                                        protocols, ihls, lengths)
+                        future_map[fut] = (uk, target_ip, opt_name, rs)
+                    for fut in as_completed(future_map):
+                        uk, target_ip, opt_name, rs = future_map[fut]
+                        try:
+                            r = fut.result()
+                            _record_result(uk, r)
+                        except Exception as exc:
+                            _out(f"[-] worker error: {exc}")
     except KeyboardInterrupt:
         print("\n[!] interrupted")
         interrupted = True
@@ -3482,16 +3672,16 @@ def main():
             print(f"[!] could not remove checkpoint: {exc}")
     elif interrupted:
         print(f"[*] checkpoint kept for resume: {ckpt_path} "
-              f"({len(completed_units)} / {len(targets_all)} worker units done so far)")
+              f"({len(completed_units)} / {total_worker_units} worker units done so far)")
 
     final_all_results = prior_all_results + all_results
 
     total = sum(r["sent"] for r in final_all_results)
     responded = sum(r["responded"] for r in final_all_results)
-    per_proto = {}
+    per_proto_counts = {}
     for r in final_all_results:
         for p, c in r["per_proto"].items():
-            per_proto[p] = per_proto.get(p, 0) + c
+            per_proto_counts[p] = per_proto_counts.get(p, 0) + c
 
     router_hits = {}
     for r in final_all_results:
@@ -3504,8 +3694,8 @@ def main():
     gave_up = [r for r in final_all_results if r.get("gave_up")]
     gave_up_labels = [r["label"] for r in gave_up]
 
-    print(f"\n[*] sent={total}  resp={responded}  per_proto={per_proto}")
-    print(f"[*] gave up: {len(gave_up)} / {len(targets_all)} worker units")
+    print(f"\n[*] sent={total}  resp={responded}  per_proto={per_proto_counts}")
+    print(f"[*] gave up: {len(gave_up)} / {total_worker_units} worker units")
 
     responded_keys = {rk: c for rk, c in router_hits.items()
                       if any(k != "timeout" for k in c)}
@@ -3536,10 +3726,13 @@ def main():
             "router_mode": ROUTER_MODE,
             "cross_product_multi_hop": CROSS_PRODUCT_MULTI_HOP,
             "ttl_matrix_mode": TTL_MATRIX_MODE,
+            "threads_mode": "per_proto" if per_proto else "global",
+            "threads": (THREADS if not per_proto else
+                        {str(k): v for k, v in _get_threads_config().items()}),
             "gw_ip": GW_IP,
             "iface": str(IFACE),
         },
-        "totals": {"sent": total, "responded": responded, "per_proto": per_proto},
+        "totals": {"sent": total, "responded": responded, "per_proto": per_proto_counts},
         "router_hits": router_hits,
         "gave_up": gave_up_labels,
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
